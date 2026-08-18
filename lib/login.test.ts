@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   PROVIDER_LOGIN,
   hyperlinkTargets,
+  loginShellCommand,
   parseLoginOutput,
   resolveLoginState,
   shellQuote,
@@ -127,8 +128,10 @@ describe("real Claude TUI output", () => {
 
 describe("login commands", () => {
   test("each provider runs its own CLI against an isolated profile", () => {
+    // A sign-in, not `setup-token`: the long-lived token that mints is scoped
+    // to inference alone, and the usage endpoint refuses it.
     expect(PROVIDER_LOGIN.claude.command("/p/claude-1")).toBe(
-      "CLAUDE_CONFIG_DIR='/p/claude-1' claude setup-token",
+      "CLAUDE_CONFIG_DIR='/p/claude-1' claude auth login --claudeai",
     );
     expect(PROVIDER_LOGIN.codex.command("/p/codex-1")).toBe(
       "CODEX_HOME='/p/codex-1' codex login --device-auth",
@@ -155,7 +158,6 @@ describe("parsing provider output", () => {
       url: "https://auth.openai.com/codex/device",
       userCode: "YLSF-7YM03",
       needsCode: false,
-      token: null,
       failureMessage: null,
     });
   });
@@ -166,17 +168,6 @@ describe("parsing provider output", () => {
       "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Ainference&code_challenge=3c1n6Wdc1F7KnN6UMrUYoViDJ&code_challenge_method=S256&state=Q9gozUewd0YQ",
     );
     expect(progress.needsCode).toBe(true);
-    expect(progress.token).toBeNull();
-  });
-
-  test("Claude's printed long-lived token is picked up", () => {
-    const progress = parseLoginOutput(
-      "claude",
-      "Success! Your token:\nsk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\n",
-    );
-    expect(progress.token).toBe(
-      "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
-    );
   });
 
   test("Cursor's deep-control link is recognized", () => {
@@ -199,19 +190,19 @@ describe("parsing provider output", () => {
   });
 });
 
-describe("login state", () => {
-  const idle = {
-    url: null,
-    userCode: null,
-    needsCode: false,
-    token: null,
-    failureMessage: null,
-  };
+/** A flow that has printed nothing yet. */
+const idle = {
+  url: null,
+  userCode: null,
+  needsCode: false,
+  exitCode: null,
+  failureMessage: null,
+};
 
+describe("login state", () => {
   test("waits for the CLI to print a link, then for approval", () => {
     expect(
       resolveLoginState({
-        kind: "codex",
         progress: idle,
         credentialReady: false,
         exited: false,
@@ -219,7 +210,6 @@ describe("login state", () => {
     ).toBe("starting");
     expect(
       resolveLoginState({
-        kind: "codex",
         progress: { ...idle, url: "https://auth.openai.com/codex/device" },
         credentialReady: false,
         exited: false,
@@ -227,29 +217,19 @@ describe("login state", () => {
     ).toBe("awaiting-approval");
   });
 
-  test("Anthropic's flow asks for the code, then verifies its token", () => {
+  test("Anthropic's flow asks for the code before anything is written", () => {
     expect(
       resolveLoginState({
-        kind: "claude",
         progress: { ...idle, url: "https://claude.com/x", needsCode: true },
         credentialReady: false,
         exited: false,
       }),
     ).toBe("awaiting-code");
-    expect(
-      resolveLoginState({
-        kind: "claude",
-        progress: { ...idle, token: "sk-ant-oat01-x" },
-        credentialReady: false,
-        exited: false,
-      }),
-    ).toBe("verifying");
   });
 
-  test("a written credential file moves a CLI-completed flow to verifying", () => {
+  test("a written credential moves a CLI-completed flow to verifying", () => {
     expect(
       resolveLoginState({
-        kind: "codex",
         progress: idle,
         credentialReady: true,
         exited: true,
@@ -260,7 +240,6 @@ describe("login state", () => {
   test("exiting with nothing to show, or a reported failure, both fail", () => {
     expect(
       resolveLoginState({
-        kind: "codex",
         progress: idle,
         credentialReady: false,
         exited: true,
@@ -268,11 +247,72 @@ describe("login state", () => {
     ).toBe("failed");
     expect(
       resolveLoginState({
-        kind: "cursor",
         progress: { ...idle, failureMessage: "nope" },
         credentialReady: true,
         exited: false,
       }),
     ).toBe("failed");
+  });
+});
+
+describe("outliving the CLI", () => {
+  test("the CLI runs inside a shell that keeps the terminal readable", () => {
+    const command = loginShellCommand("claude", "/p/claude-1", 60);
+    expect(command).toContain(
+      "CLAUDE_CONFIG_DIR='/p/claude-1' claude auth login --claudeai",
+    );
+    // BB serves output only while a session runs, and the token is printed
+    // moments before the CLI exits.
+    expect(command).toContain("sleep 60");
+  });
+
+  test("the printed marker, not the session, reports the CLI's status", () => {
+    expect(
+      parseLoginOutput("claude", "done\n[bb-login-exit:0]\n").exitCode,
+    ).toBe(0);
+    expect(parseLoginOutput("claude", "still running").exitCode).toBeNull();
+    // A shell that echoes its own command line has not exited.
+    expect(
+      parseLoginOutput(
+        "claude",
+        `claude setup-token; printf '\\n[bb-login-exit:%s]\\n' "$?"`,
+      ).exitCode,
+    ).toBeNull();
+  });
+
+  test("a prompt the user already answered stops being a question", () => {
+    const prompt = "Pastecodehereifprompted>";
+    expect(parseLoginOutput("claude", prompt).needsCode).toBe(true);
+    expect(
+      parseLoginOutput("claude", `${prompt}\nworking…`, {
+        answeredOffset: prompt.length,
+      }).needsCode,
+    ).toBe(false);
+    // Asking twice is a real question again.
+    expect(
+      parseLoginOutput("claude", `${prompt}\n${prompt}`, {
+        answeredOffset: prompt.length,
+      }).needsCode,
+    ).toBe(true);
+  });
+
+  test("a submitted code waits on the CLI instead of being asked for again", () => {
+    expect(
+      resolveLoginState({
+        progress: { ...idle, url: "https://claude.com/x" },
+        credentialReady: false,
+        exited: false,
+        codeSubmitted: true,
+      }),
+    ).toBe("verifying");
+  });
+
+  test("Anthropic's rejection is explained, not echoed", () => {
+    const message = parseLoginOutput(
+      "claude",
+      "OAuth error: Request failed with status code 400\nPress Enter to retry.",
+    ).failureMessage;
+    expect(message).toContain("rejected that code");
+    expect(message).toContain("#");
   });
 });

@@ -3,6 +3,7 @@
 // The plugin reads these files, it never writes them: the harness owns the
 // tokens and refreshes them on its next run. Refreshing here would rotate a
 // refresh token out from under the tool that owns it.
+import { createHash } from "node:crypto";
 import { z } from "zod";
 
 export interface ClaudeCredential {
@@ -218,3 +219,18 @@ export const CREDENTIAL_FILE_NAMES = {
   codex: "auth.json",
   cursor: "auth.json",
 } as const;
+
+/** The macOS keychain service Claude Code uses for its default profile. */
+export const CLAUDE_KEYCHAIN_SERVICE_PREFIX = "Claude Code-credentials";
+
+/**
+ * The keychain entry a `CLAUDE_CONFIG_DIR` maps to. On macOS Claude Code keeps
+ * its tokens in the keychain rather than in the profile, one entry per profile,
+ * named for the first eight hex digits of the SHA-256 of the directory path.
+ * Without this a profile signed in through this plugin looks empty: no
+ * `.credentials.json` is ever written beside it.
+ */
+export function claudeKeychainService(directory: string): string {
+  const digest = createHash("sha256").update(directory).digest("hex");
+  return `${CLAUDE_KEYCHAIN_SERVICE_PREFIX}-${digest.slice(0, 8)}`;
+}

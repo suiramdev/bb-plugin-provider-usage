@@ -17,6 +17,17 @@ export type LoginState =
   | "connected"
   | "failed";
 
+/** A phrase a CLI prints when its flow went wrong, and what to say about it. */
+export interface LoginFailure {
+  /** Matched against the CLI's output with spaces optional. */
+  phrase: string;
+  /**
+   * Shown instead of echoing the phrase. Omitted when the CLI's own wording is
+   * already the clearest thing to say.
+   */
+  message?: string;
+}
+
 /** What a provider's login can offer, and what it needs from the user. */
 export interface ProviderLoginSupport {
   /** The command that performs the provider's own OAuth flow. */
@@ -33,7 +44,7 @@ export interface ProviderLoginSupport {
   summary: string;
   /** Host substrings a sign-in URL from this CLI must match. */
   urlHosts: readonly string[];
-  failurePhrases: readonly string[];
+  failurePhrases: readonly LoginFailure[];
 }
 
 /** Single-quote for POSIX shells: the profile path is ours, but never trust it. */
@@ -43,17 +54,38 @@ export function shellQuote(value: string): string {
 
 export const PROVIDER_LOGIN: Record<ProviderKind, ProviderLoginSupport> = {
   claude: {
-    // Anthropic's long-lived-token flow: OAuth with PKCE in the browser, then
-    // a code pasted back. A one-year token needs no refresh, which keeps this
-    // plugin out of Claude Code's token rotation.
+    // Claude Code's own account sign-in: OAuth with PKCE in the browser, then a
+    // code pasted back, and the credential lands wherever the harness keeps it.
+    //
+    // Not `claude setup-token`. That mints a long-lived token, which is
+    // tempting — it never needs refreshing — but it is granted `user:inference`
+    // alone, and the usage endpoint answers 403 to anything without
+    // `user:profile`. A sign-in asks for the full set Claude Code itself uses.
     command: (dir) =>
-      `CLAUDE_CONFIG_DIR=${shellQuote(dir)} claude setup-token`,
+      `CLAUDE_CONFIG_DIR=${shellQuote(dir)} claude auth login --claudeai`,
     credentialPath: (dir) => `${dir}/.credentials.json`,
     pastesCodeBack: true,
     summary:
-      "Opens Anthropic's sign-in page through Claude Code's own OAuth flow, then asks for the code it gives you.",
+      "Opens Anthropic's sign-in page through Claude Code's own OAuth flow, then asks for the code it gives you. Claude Code also opens your default browser: if it is already signed in to Claude, the flow can finish there on its own and connect that account, so sign out or use a private window to add a different one.",
     urlHosts: ["claude.com", "claude.ai", "anthropic.com"],
-    failurePhrases: ["invalid code", "login failed", "authentication failed"],
+    failurePhrases: [
+      // Claude Code stays open and offers a retry, but its next prompt is a
+      // fresh exchange the pasted code can no longer satisfy, so the attempt is
+      // reported as over rather than silently asking for the same code again.
+      {
+        phrase: "oauth error",
+        message:
+          "Anthropic rejected that code. Copy the whole code from the browser — it includes the part after the `#` — and start the sign-in again.",
+      },
+      {
+        phrase: "press enter to retry",
+        message:
+          "Anthropic rejected that code. Copy the whole code from the browser — it includes the part after the `#` — and start the sign-in again.",
+      },
+      { phrase: "invalid code" },
+      { phrase: "login failed" },
+      { phrase: "authentication failed" },
+    ],
   },
   codex: {
     // OpenAI's device-authorization flow: the CLI polls, so nothing has to
@@ -65,7 +97,12 @@ export const PROVIDER_LOGIN: Record<ProviderKind, ProviderLoginSupport> = {
     summary:
       "Shows a one-time device code to enter on OpenAI's site; Codex finishes the sign-in itself.",
     urlHosts: ["auth.openai.com", "openai.com", "chatgpt.com"],
-    failurePhrases: ["login failed", "expired", "timed out", "cancelled"],
+    failurePhrases: [
+      { phrase: "login failed" },
+      { phrase: "expired" },
+      { phrase: "timed out" },
+      { phrase: "cancelled" },
+    ],
   },
   cursor: {
     // Cursor's CLI opens a browser session and waits. HOME is the only knob it
@@ -77,9 +114,39 @@ export const PROVIDER_LOGIN: Record<ProviderKind, ProviderLoginSupport> = {
     summary:
       "Opens Cursor's sign-in page and waits for approval. Cursor keeps one session per machine, so this may replace the machine's current Cursor session.",
     urlHosts: ["cursor.com", "cursor.sh"],
-    failurePhrases: ["login failed", "authentication failed", "timed out"],
+    failurePhrases: [
+      { phrase: "login failed" },
+      { phrase: "authentication failed" },
+      { phrase: "timed out" },
+    ],
   },
 };
+
+/**
+ * BB serves a terminal's output only while its session runs, and Claude Code
+ * prints its token milliseconds before exiting — so a flow read at the wrong
+ * moment loses the very thing it was waiting for. The CLI therefore runs inside
+ * a shell that outlives it: the session stays readable afterwards, and a marker
+ * the shell prints, rather than the session's status, is what says the CLI is
+ * done. The trailing sleep is a ceiling, not a schedule; the terminal is closed
+ * as soon as the flow settles.
+ */
+export const LOGIN_KEEPALIVE_SECONDS = 900;
+
+/**
+ * Matched against the *rendered* marker, so a shell that echoes its own command
+ * line cannot be mistaken for the CLI having exited.
+ */
+const EXIT_MARKER_PATTERN = /\[bb-login-exit:(\d{1,3})\]/u;
+
+export function loginShellCommand(
+  kind: ProviderKind,
+  profileDirectory: string,
+  keepAliveSeconds = LOGIN_KEEPALIVE_SECONDS,
+): string {
+  const command = PROVIDER_LOGIN[kind].command(profileDirectory);
+  return `${command}; printf '\\n[bb-login-exit:%s]\\n' "$?"; sleep ${keepAliveSeconds}`;
+}
 
 export interface LoginProgress {
   /** The sign-in URL the CLI printed, once it has printed one. */
@@ -88,8 +155,8 @@ export interface LoginProgress {
   userCode: string | null;
   /** The CLI is waiting for the code the browser handed the user. */
   needsCode: boolean;
-  /** A long-lived token printed on success (Anthropic's flow). */
-  token: string | null;
+  /** The CLI's exit status, once its keep-alive shell has reported one. */
+  exitCode: number | null;
   failureMessage: string | null;
 }
 
@@ -175,7 +242,6 @@ export function unwrapUrls(
 }
 
 const DEVICE_CODE_PATTERN = /\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b/u;
-const ANTHROPIC_TOKEN_PATTERN = /\bsk-ant-[A-Za-z0-9_-]{20,}\b/u;
 /**
  * Claude Code's TUI positions text with cursor moves instead of spaces, so
  * stripped output reads "Pastecodehereifprompted". Every phrase this module
@@ -189,12 +255,26 @@ const CODE_PROMPT_PATTERN = phrasePattern(
   "paste code|enter the code|paste it here",
 );
 
+export interface ParseLoginOptions {
+  /**
+   * How much of the output a submitted code has already answered. A TUI's
+   * prompt stays in the scrollback forever, so without this the flow would keep
+   * asking for a code the user has already given.
+   */
+  answeredOffset?: number;
+}
+
 export function parseLoginOutput(
   kind: ProviderKind,
   rawOutput: string,
+  options: ParseLoginOptions = {},
 ): LoginProgress {
   const support = PROVIDER_LOGIN[kind];
   const text = unwrapUrls(stripAnsi(rawOutput));
+  const answeredOffset = options.answeredOffset ?? 0;
+  // Only a prompt printed after the last submission is still unanswered.
+  const unanswered =
+    answeredOffset > 0 ? stripAnsi(rawOutput.slice(answeredOffset)) : text;
 
   // Hyperlink escapes hold the URL exactly as printed; the visible rows are the
   // fallback for CLIs that print a plain link. Later prints supersede earlier
@@ -211,29 +291,33 @@ export function parseLoginOutput(
     fromText.at(-1) ??
     null;
 
-  const failurePhrase = support.failurePhrases.find((phrase) =>
-    phrasePattern(phrase).test(text),
+  const failure = support.failurePhrases.find((candidate) =>
+    phrasePattern(candidate.phrase).test(text),
   );
+  const exitMatch = EXIT_MARKER_PATTERN.exec(text);
 
   return {
     url,
     userCode: kind === "codex" ? (DEVICE_CODE_PATTERN.exec(text)?.[0] ?? null) : null,
-    needsCode: support.pastesCodeBack && CODE_PROMPT_PATTERN.test(text),
-    token:
-      kind === "claude" ? (ANTHROPIC_TOKEN_PATTERN.exec(text)?.[0] ?? null) : null,
-    failureMessage: failurePhrase
-      ? `The ${kind} CLI reported: ${failurePhrase}.`
+    needsCode: support.pastesCodeBack && CODE_PROMPT_PATTERN.test(unanswered),
+    exitCode: exitMatch ? Number(exitMatch[1]) : null,
+    failureMessage: failure
+      ? (failure.message ?? `The ${kind} CLI reported: ${failure.phrase}.`)
       : null,
   };
 }
 
 export interface LoginStateInput {
-  kind: ProviderKind;
   progress: LoginProgress;
-  /** The CLI's credential file has appeared in the isolated profile. */
+  /**
+   * The credential the CLI writes has appeared — a file in the isolated
+   * profile, or the keychain entry that profile maps to.
+   */
   credentialReady: boolean;
   /** The login process has exited. */
   exited: boolean;
+  /** A code has been handed to the CLI and no answer has come back yet. */
+  codeSubmitted?: boolean;
 }
 
 /**
@@ -245,7 +329,7 @@ export function resolveLoginState(input: LoginStateInput): LoginState {
   if (input.progress.failureMessage !== null) {
     return "failed";
   }
-  if (input.kind === "claude" ? input.progress.token !== null : input.credentialReady) {
+  if (input.credentialReady) {
     return "verifying";
   }
   if (input.exited) {
@@ -255,6 +339,11 @@ export function resolveLoginState(input: LoginStateInput): LoginState {
   }
   if (input.progress.needsCode) {
     return "awaiting-code";
+  }
+  if (input.codeSubmitted === true) {
+    // The code is with the CLI, which has neither printed a token nor
+    // complained yet.
+    return "verifying";
   }
   return input.progress.url === null ? "starting" : "awaiting-approval";
 }

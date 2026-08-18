@@ -19,7 +19,9 @@ import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  CLAUDE_KEYCHAIN_SERVICE_PREFIX,
   CREDENTIAL_FILE_NAMES,
+  claudeKeychainService,
   claudePlanLabel,
   parseClaudeAccountEmail,
   parseClaudeCredentials,
@@ -35,6 +37,7 @@ import {
 import {
   LOGIN_TERMINAL_COLUMNS,
   PROVIDER_LOGIN,
+  loginShellCommand,
   parseLoginOutput,
   resolveLoginState,
   type LoginProgress,
@@ -61,7 +64,6 @@ const CLAUDE_OAUTH_BETA_HEADER = "oauth-2025-04-20";
 const CLAUDE_USER_AGENT = "claude-code/2.1.0";
 const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const CURSOR_DASHBOARD_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService";
-const CLAUDE_KEYCHAIN_SERVICE_PREFIX = "Claude Code-credentials";
 const CURSOR_KEYCHAIN_SERVICE = "cursor-access-token";
 /** Isolated sign-in profiles live under the host's home, out of the way. */
 const PROFILE_PARENT_DIRECTORY = ".bb-provider-usage";
@@ -582,22 +584,27 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
-   * On macOS, Claude Code keeps the live token in the keychain and leaves the
-   * profile's `.credentials.json` behind as a stale copy. So a default-profile
-   * directory resolves through the keychain first, exactly as the harness does,
-   * instead of reporting a live account as expired.
+   * Where a Claude profile's live token could be, best first. On macOS the
+   * profile's `.credentials.json` is at most a stale copy of what the keychain
+   * holds, so the keychain is read the way the harness reads it, instead of
+   * reporting a live account as expired. The default profile predates the
+   * per-profile naming and still answers to the bare service name.
    */
   async function claudeCredentialCandidates(
     account: StoredAccount,
     payload: { raw: string | null; directory: string | null },
   ): Promise<string[]> {
-    const keychainRaw =
-      payload.directory !== null &&
-      isDefaultClaudeProfile(payload.directory) &&
-      (await isServerHost(account.hostId))
-        ? await readKeychainSecret(CLAUDE_KEYCHAIN_SERVICE_PREFIX)
-        : null;
-    return [keychainRaw, payload.raw].filter(
+    const directory = payload.directory;
+    const services =
+      directory === null || !(await isServerHost(account.hostId))
+        ? []
+        : isDefaultClaudeProfile(directory)
+          ? [CLAUDE_KEYCHAIN_SERVICE_PREFIX, claudeKeychainService(directory)]
+          : [claudeKeychainService(directory)];
+    const fromKeychain = await Promise.all(
+      services.map(async (service) => readKeychainSecret(service)),
+    );
+    return [...fromKeychain, payload.raw].filter(
       (raw): raw is string => raw !== null,
     );
   }
@@ -1054,6 +1061,18 @@ export default async function plugin(bb: BbPluginApi) {
     terminalId: string;
     startedAt: number;
     settled: boolean;
+    /**
+     * Everything the terminal has printed, kept here rather than re-read on
+     * demand: BB serves a session's output only while it runs, and the token
+     * this flow is waiting for is printed moments before the CLI exits.
+     */
+    output: string;
+    /** Cursor into the terminal's chunk stream, so each read is incremental. */
+    nextSeq: number;
+    /** The terminal is gone — closed by the user, or its session dropped. */
+    terminalGone: boolean;
+    /** How much output the last submitted code answered. */
+    answeredOffset: number;
   }
 
   /**
@@ -1105,40 +1124,56 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function readLoginOutput(login: PendingLogin): Promise<string> {
-    const output = await bb.sdk.terminals.output({
-      terminalId: login.terminalId,
-      tailBytes: 64_000,
-    });
-    return output.chunks
-      .map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8"))
-      .join("");
+  /**
+   * Drains whatever the terminal has printed since the last read into the
+   * login's own buffer. A terminal that has gone away is not an error here: the
+   * output already collected is what the flow gets to work with.
+   */
+  async function pumpLoginOutput(login: PendingLogin): Promise<void> {
+    try {
+      const output = await bb.sdk.terminals.output({
+        terminalId: login.terminalId,
+        sinceSeq: login.nextSeq,
+      });
+      login.output += output.chunks
+        .map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8"))
+        .join("");
+      login.nextSeq = output.nextSeq;
+    } catch (error) {
+      login.terminalGone = true;
+      bb.log.warn(`login terminal output unavailable: ${errorMessage(error)}`);
+    }
   }
 
   /**
-   * The credential a finished sign-in left behind. Anthropic's flow prints a
-   * long-lived token; the others write a credential file into the isolated
-   * profile. Cursor keeps one session per machine, so its file may never appear
-   * and the machine keychain entry is what the login actually produced.
+   * The credential a finished sign-in left behind. Every CLI writes one rather
+   * than printing it: a file in the isolated profile, or — on macOS, for Claude
+   * Code — the keychain entry that profile maps to. Cursor keeps one session
+   * per machine, so its file may never appear and the machine's own keychain
+   * entry is what the login actually produced.
    */
   async function loginCredential(
     login: PendingLogin,
-    progress: LoginProgress,
   ): Promise<UsageCredential | null> {
-    if (login.kind === "claude") {
-      return progress.token === null
-        ? null
-        : { type: "token", accessToken: progress.token, accountId: null };
-    }
     const path = PROVIDER_LOGIN[login.kind].credentialPath(
       login.profileDirectory,
     );
     if ((await readHostFile(path, login.hostId)) !== null) {
       return { type: "profile-dir", path: login.profileDirectory };
     }
+    if (!(await isServerHost(login.hostId))) {
+      return null;
+    }
+    if (login.kind === "claude") {
+      // The profile directory is still what gets stored: it is where the email
+      // is read from, and probing resolves the keychain entry from it.
+      const service = claudeKeychainService(login.profileDirectory);
+      return (await readKeychainSecret(service)) === null
+        ? null
+        : { type: "profile-dir", path: login.profileDirectory };
+    }
     if (
       login.kind === "cursor" &&
-      (await isServerHost(login.hostId)) &&
       (await readKeychainSecret(CURSOR_KEYCHAIN_SERVICE)) !== null
     ) {
       return { type: "keychain", service: CURSOR_KEYCHAIN_SERVICE };
@@ -1165,7 +1200,10 @@ export default async function plugin(bb: BbPluginApi) {
       cols: LOGIN_TERMINAL_COLUMNS,
       rows: 40,
       scope: { kind: "host_path", hostId, cwd: home },
-      start: { mode: "command", command: support.command(profileDirectory) },
+      start: {
+        mode: "command",
+        command: loginShellCommand(request.kind, profileDirectory),
+      },
       title: `Sign in to ${PROVIDER_LABELS[request.kind]}`,
     });
 
@@ -1178,6 +1216,10 @@ export default async function plugin(bb: BbPluginApi) {
       terminalId: terminal.id,
       startedAt: Date.now(),
       settled: false,
+      output: "",
+      nextSeq: 0,
+      terminalGone: false,
+      answeredOffset: 0,
     });
     return { loginId: id, profileDirectory, summary: support.summary };
   }
@@ -1203,17 +1245,19 @@ export default async function plugin(bb: BbPluginApi) {
       };
     }
 
-    const [output, session] = await Promise.all([
-      readLoginOutput(login),
-      bb.sdk.terminals.get({ terminalId: login.terminalId }),
-    ]);
-    const progress = parseLoginOutput(login.kind, output);
-    const credential = await loginCredential(login, progress);
+    await pumpLoginOutput(login);
+    const progress = parseLoginOutput(login.kind, login.output, {
+      answeredOffset: login.answeredOffset,
+    });
+    const credential = await loginCredential(login);
     const state = resolveLoginState({
-      kind: login.kind,
       progress,
       credentialReady: credential !== null,
-      exited: session.status === "exited",
+      // The keep-alive shell outlives the CLI, so the marker it prints — or the
+      // terminal disappearing under us — is what ends the flow, never the
+      // session's own status.
+      exited: progress.exitCode !== null || login.terminalGone,
+      codeSubmitted: login.answeredOffset > 0,
     });
 
     if (state === "verifying" && credential !== null) {
@@ -1317,6 +1361,11 @@ export default async function plugin(bb: BbPluginApi) {
       if (!login) {
         return { ok: false, message: "This sign-in is no longer running." };
       }
+      // Draining first fixes the prompt this code answers: a TUI never erases
+      // it from the scrollback, so anything printed afterwards is what decides
+      // whether the CLI is still asking.
+      await pumpLoginOutput(login);
+      login.answeredOffset = login.output.length;
       await bb.sdk.terminals.input({
         terminalId: login.terminalId,
         dataBase64: Buffer.from(`${code.trim()}\r`, "utf8").toString("base64"),

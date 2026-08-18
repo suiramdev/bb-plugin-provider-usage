@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Mock } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin, { type UsageSnapshot } from "./server";
+import { loginShellCommand } from "./lib/login";
 
 const CLAUDE_USAGE = {
   five_hour: { utilization: 7, resets_at: "2026-08-18T12:39:59Z" },
@@ -160,18 +161,32 @@ function createHost() {
           const terminal = terminals.find((entry) => entry.id === terminalId);
           return { id: terminalId, status: terminal?.status ?? "exited" };
         },
-        output: async ({ terminalId }: { terminalId: string }) => {
+        output: async ({
+          terminalId,
+          sinceSeq,
+        }: {
+          terminalId: string;
+          sinceSeq?: number;
+        }) => {
           const terminal = terminals.find((entry) => entry.id === terminalId);
+          if (!terminal || terminal.status !== "running") {
+            // What BB does once a session stops: the buffer is gone, and the
+            // read fails rather than replaying it.
+            throw new Error(
+              "HTTP 409: Terminal output is unavailable because the session is not running",
+            );
+          }
+          // Sequence numbers count characters served, so a caller that passes
+          // the last `nextSeq` back sees only what is new.
+          const fresh = terminal.output.slice(sinceSeq ?? 0);
           return {
             chunks: [
               {
-                seq: 1,
-                dataBase64: Buffer.from(terminal?.output ?? "", "utf8").toString(
-                  "base64",
-                ),
+                seq: terminal.output.length,
+                dataBase64: Buffer.from(fresh, "utf8").toString("base64"),
               },
             ],
-            nextSeq: 2,
+            nextSeq: terminal.output.length,
             truncated: false,
           };
         },
@@ -511,7 +526,7 @@ test("the Codex sign-in runs the CLI's device flow and connects what it writes",
     /^\/Users\/me\/\.bb-provider-usage\/codex-login_/u,
   );
   expect(lastTerminal().command).toBe(
-    `CODEX_HOME='${begun.profileDirectory}' codex login --device-auth`,
+    loginShellCommand("codex", begun.profileDirectory),
   );
 
   lastTerminal().output = CODEX_DEVICE_OUTPUT;
@@ -524,9 +539,10 @@ test("the Codex sign-in runs the CLI's device flow and connects what it writes",
     userCode: "QWER-1234",
   });
 
-  // The CLI finishes the exchange itself and writes its credential file.
+  // The CLI finishes the exchange itself and writes its credential file, then
+  // exits inside the shell that keeps the terminal readable.
   hostFiles[`${begun.profileDirectory}/auth.json`] = CODEX_AUTH;
-  lastTerminal().status = "exited";
+  lastTerminal().output += "\n[bb-login-exit:0]\n";
   const connected = (await harness.behavior.callRpc("loginStatus", {
     loginId: begun.loginId,
   })) as LoginStatus;
@@ -556,7 +572,7 @@ test("the Codex sign-in runs the CLI's device flow and connects what it writes",
   await harness.lifecycle.dispose();
 });
 
-test("the Claude sign-in asks for the browser's code and stores the printed token", async () => {
+test("the Claude sign-in asks for the browser's code and connects what it wrote", async () => {
   const { bb, harness } = createHost();
   await plugin(bb);
 
@@ -566,15 +582,14 @@ test("the Claude sign-in asks for the browser's code and stores the printed toke
     hostId: "host_1",
   })) as { loginId: string; profileDirectory: string };
   expect(lastTerminal().command).toBe(
-    `CLAUDE_CONFIG_DIR='${begun.profileDirectory}' claude setup-token`,
+    loginShellCommand("claude", begun.profileDirectory),
   );
 
-  // The TUI fills its 120 columns, wraps mid-URL, repeats the URL inside an
-  // OSC 8 hyperlink escape, and drops the spaces between words.
+  // The sign-in asks for every scope Claude Code uses; a token scoped to
+  // inference alone is refused by the usage endpoint.
   const authorizeUrl =
-    "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Ainference&state=lQsKeIc8";
-  const wrapped = `${authorizeUrl.slice(0, 118)}\r\n${authorizeUrl.slice(118)}`;
-  lastTerminal().output = `Browserdidn'topen?Usetheurlbelowtosignin\r\n\u001B]8;;${authorizeUrl}\u0007${wrapped}\u001B]8;;\u0007\r\nPastecodehereifprompted>`;
+    "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference&state=lQsKeIc8";
+  lastTerminal().output = `Opening browser to sign in…\r\nIf the browser didn't open, visit: \u001B]8;;${authorizeUrl}\u0007${authorizeUrl}\u001B]8;;\u0007\r\nPaste code here if prompted > `;
   const awaitingCode = (await harness.behavior.callRpc("loginStatus", {
     loginId: begun.loginId,
   })) as LoginStatus;
@@ -588,8 +603,18 @@ test("the Claude sign-in asks for the browser's code and stores the printed toke
   expect(sent.ok).toBe(true);
   expect(lastTerminal().input).toEqual(["abc123#state\r"]);
 
-  lastTerminal().output +=
-    "\nSuccess! sk-ant-oat01-QQQQWWWWEEEERRRRTTTTYYYYUUUUIIII0000\n";
+  // The prompt stays in the scrollback forever, so a poll between the code
+  // going in and the credential appearing must not ask for the code again.
+  expect(
+    ((await harness.behavior.callRpc("loginStatus", {
+      loginId: begun.loginId,
+    })) as LoginStatus).state,
+  ).toBe("verifying");
+
+  // Claude Code writes the credential itself and keeps refreshing it, which is
+  // the whole reason the sign-in runs through the harness.
+  hostFiles[`${begun.profileDirectory}/.credentials.json`] = CLAUDE_PROFILE;
+  lastTerminal().output += "\nLogin successful\n[bb-login-exit:0]\n";
   const connected = (await harness.behavior.callRpc("loginStatus", {
     loginId: begun.loginId,
   })) as LoginStatus;
@@ -598,14 +623,46 @@ test("the Claude sign-in asks for the browser's code and stores the printed toke
   expect(
     connected.snapshot?.accounts.find((account) => account.source === "custom"),
   ).toMatchObject({ kind: "claude", label: "Claude (work)", status: "ok" });
-  // The token itself never leaves the backend.
-  expect(connected.snapshot?.connectedAccounts[0]?.credentialHint).toBe(
-    "pasted token …0000",
-  );
+  expect(connected.snapshot?.connectedAccounts[0]).toMatchObject({
+    credentialType: "profile-dir",
+    credentialHint: begun.profileDirectory,
+  });
   const [, init] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
   expect(new Headers(init.headers).get("Authorization")).toBe(
-    "Bearer sk-ant-oat01-QQQQWWWWEEEERRRRTTTTYYYYUUUUIIII0000",
+    "Bearer sk-ant-oat01-live",
   );
+  // The profile holds the credential, so it is not cleaned up.
+  expect(removedPaths).toEqual([]);
+
+  await harness.lifecycle.dispose();
+});
+
+test("a code Anthropic rejects is reported, not silently asked for again", async () => {
+  const { bb, harness } = createHost();
+  await plugin(bb);
+
+  const begun = (await harness.behavior.callRpc("beginLogin", {
+    kind: "claude",
+    label: "Claude (typo)",
+    hostId: "host_1",
+  })) as { loginId: string; profileDirectory: string };
+  lastTerminal().output = "Pastecodehereifprompted>";
+  await harness.behavior.callRpc("submitLoginCode", {
+    loginId: begun.loginId,
+    code: "half-a-code",
+  });
+
+  // Claude Code keeps its prompt on screen and offers a retry the pasted code
+  // can no longer satisfy, so the attempt is reported rather than repeated.
+  lastTerminal().output +=
+    "\nOAuth error: Request failed with status code 400\nPress Enter to retry.\n";
+  const rejected = (await harness.behavior.callRpc("loginStatus", {
+    loginId: begun.loginId,
+  })) as LoginStatus;
+
+  expect(rejected.state).toBe("failed");
+  expect(rejected.message).toContain("rejected that code");
+  expect(removedPaths).toEqual([begun.profileDirectory]);
 
   await harness.lifecycle.dispose();
 });
@@ -619,6 +676,8 @@ test("a sign-in that ends with nothing to connect fails and stores nothing", asy
     label: "Codex (abandoned)",
     hostId: "host_1",
   })) as { loginId: string; profileDirectory: string };
+  // BB serves no output once a session stops, which is all the answer a flow
+  // with nothing to show is going to get.
   lastTerminal().status = "exited";
 
   const failed = (await harness.behavior.callRpc("loginStatus", {

@@ -419,36 +419,42 @@ function ProviderSignIn({
       ) : null}
 
       {state === "awaiting-code" ? (
-        <div className="flex items-center gap-2">
-          <Input
-            value={code}
-            onChange={(event) => setCode(event.target.value)}
-            placeholder="Paste the code from the browser"
-            aria-label="Sign-in code"
-          />
-          <Button
-            size="sm"
-            disabled={code.trim().length === 0}
-            onClick={() => {
-              void rpc
-                .call("submitLoginCode", { loginId, code })
-                .then((result) => {
-                  if (!result.ok) {
-                    toast.error(result.message ?? "Could not send the code.");
-                    return;
-                  }
-                  setCode("");
-                  setState("verifying");
-                })
-                .catch((error: unknown) => {
-                  toast.error(
-                    error instanceof Error ? error.message : String(error),
-                  );
-                });
-            }}
-          >
-            Submit
-          </Button>
+        <div className="space-y-2">
+          <p className="text-xs text-muted-foreground">
+            Paste the whole code the browser shows, including the part after the
+            “#”.
+          </p>
+          <div className="flex items-center gap-2">
+            <Input
+              value={code}
+              onChange={(event) => setCode(event.target.value)}
+              placeholder="Paste the code from the browser"
+              aria-label="Sign-in code"
+            />
+            <Button
+              size="sm"
+              disabled={code.trim().length === 0}
+              onClick={() => {
+                void rpc
+                  .call("submitLoginCode", { loginId, code })
+                  .then((result) => {
+                    if (!result.ok) {
+                      toast.error(result.message ?? "Could not send the code.");
+                      return;
+                    }
+                    setCode("");
+                    setState("verifying");
+                  })
+                  .catch((error: unknown) => {
+                    toast.error(
+                      error instanceof Error ? error.message : String(error),
+                    );
+                  });
+              }}
+            >
+              Submit
+            </Button>
+          </div>
         </div>
       ) : null}
 
@@ -460,7 +466,7 @@ function ProviderSignIn({
 
       {state === "verifying" ? (
         <p className="text-xs text-muted-foreground">
-          Checking that the new account can report usage…
+          Checking the sign-in with {PROVIDER_LABELS[kind]}…
         </p>
       ) : null}
 

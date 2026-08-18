@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
+  claudeKeychainService,
   claudePlanLabel,
   parseClaudeAccountEmail,
   parseClaudeCredentials,
@@ -67,6 +68,21 @@ describe("Claude credentials", () => {
       ),
     ).toBe("me@example.com");
     expect(parseClaudeAccountEmail("{}")).toBeNull();
+  });
+});
+
+describe("Claude keychain entries", () => {
+  test("a profile directory names the keychain entry it writes", () => {
+    // The rule was read off a live macOS install, where the entry Claude Code
+    // had written for a profile matched this digest of its path. It is what
+    // makes a profile signed in through this plugin findable at all: no
+    // `.credentials.json` is written beside it.
+    expect(claudeKeychainService("/Users/me/.claude")).toBe(
+      "Claude Code-credentials-0bd83d07",
+    );
+    expect(claudeKeychainService("/p/claude-1")).toBe(
+      "Claude Code-credentials-c555ef15",
+    );
   });
 });
 
