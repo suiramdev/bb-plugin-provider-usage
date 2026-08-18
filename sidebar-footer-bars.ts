@@ -3,8 +3,14 @@
 // BB's `sidebarFooterAction` slot is host-rendered chrome — it takes an icon,
 // a tooltip, and a `run` callback, not a component — so live bars in the footer
 // have to come from a trusted content script that owns its own DOM. This module
-// is that script: plain DOM (no second React root), styled with the plugin
-// stylesheet's host-theme utilities, and fully reversible.
+// is that script: plain DOM (no second React root), and fully reversible.
+//
+// Styling has one hard rule. The plugin's own stylesheet wraps every utility in
+// `@scope ([data-bb-plugin="provider-usage"], …)`, and these nodes live in BB's
+// footer, outside that scope — so the plugin's utilities never reach them. Only
+// classes BB's own stylesheet ships can be borrowed here; anything BB does not
+// use itself, including a palette colour like `amber-500` or an arbitrary width
+// like `w-[3.5rem]`, silently resolves to nothing and has to be set inline.
 //
 // Every node, observer, listener, timer, and in-flight request created here is
 // released by the returned disposer or by the mount signal aborting.
@@ -20,10 +26,17 @@ const FOOTER_SELECTOR = '[data-sidebar="footer"]';
 
 const POLL_INTERVAL_MS = 30_000;
 
-const TONE_CLASSES = {
-  normal: "bg-primary",
-  warning: "bg-amber-500",
-  critical: "bg-destructive",
+/**
+ * Theme tokens for the tones BB has a colour for, and a literal for the one it
+ * does not: BB's stylesheet contains no amber, so the warning fill would render
+ * transparent — a bar that reads as empty exactly when it matters most.
+ * `oklch(76.9% 0.188 70.08)` is Tailwind's `amber-500`, the same warning colour
+ * the plugin's own page uses.
+ */
+const TONE_COLORS = {
+  normal: "var(--primary)",
+  warning: "oklch(76.9% 0.188 70.08)",
+  critical: "var(--destructive)",
 } as const;
 
 interface MountContext {
@@ -65,10 +78,14 @@ function renderRow(row: FooterBarRow, pluginId: string): HTMLElement {
   button.setAttribute("aria-label", row.title);
   button.addEventListener("click", () => openPluginPage(pluginId));
 
+  // Widths are inline for the same reason as the tone colour: `w-[3.5rem]` is
+  // an arbitrary value BB never uses, so the class would resolve to nothing and
+  // the columns would size to their text instead of lining up.
   const label = element(
     "span",
-    "w-[3.5rem] shrink-0 truncate text-[10px] leading-none text-muted-foreground",
+    "shrink-0 truncate text-[10px] leading-none text-muted-foreground",
   );
+  label.style.width = "3.5rem";
   label.textContent = row.displayLabel;
 
   const track = element(
@@ -77,15 +94,17 @@ function renderRow(row: FooterBarRow, pluginId: string): HTMLElement {
   );
   const fill = element(
     "span",
-    `block h-full rounded-full transition-[width] duration-300 ${TONE_CLASSES[row.tone]}`,
+    "block h-full rounded-full transition-[width] duration-300",
   );
+  fill.style.backgroundColor = TONE_COLORS[row.tone];
   fill.style.width = `${row.fillPercent}%`;
   track.append(fill);
 
   const value = element(
     "span",
-    "w-[2.5rem] shrink-0 text-right text-[10px] leading-none tabular-nums text-muted-foreground",
+    "shrink-0 text-right text-[10px] leading-none tabular-nums text-muted-foreground",
   );
+  value.style.width = "2.5rem";
   value.textContent = row.valueText;
 
   // BB clamps its sidebar to 240–460px and collapses it offcanvas rather than

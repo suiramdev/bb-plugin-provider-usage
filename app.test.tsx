@@ -67,6 +67,15 @@ function barWidths(): string[] {
   );
 }
 
+function barColors(): string[] {
+  return Array.from(
+    document.querySelectorAll<HTMLElement>(
+      "[data-provider-usage-footer-bars] span > span",
+    ),
+    (fill) => fill.style.backgroundColor,
+  );
+}
+
 let snapshot: UsageSnapshot;
 let fetchMock: Mock;
 let mounted: Awaited<ReturnType<typeof mountPluginContentScripts>> | null = null;
@@ -142,6 +151,26 @@ test("per-window mode names the windows and follows the remaining mode", async (
 
   expect(barWidths()).toEqual(["93%", "6%"]);
   expect(footerStrip()?.textContent).toBe("Session93%Week6%");
+});
+
+test("every tone paints a colour, including the one BB's stylesheet lacks", async () => {
+  snapshot.footerBars = "window";
+  snapshot.accounts[0]!.windows = [
+    { label: "Current session", usedPercent: 10, resetsAt: null },
+    { label: "Weekly limit", usedPercent: 80, resetsAt: null },
+    { label: "Opus weekly limit", usedPercent: 95, resetsAt: null },
+  ];
+  await mountFooterBars();
+
+  const [normal, warning, critical] = barColors();
+  expect(normal).toBe("var(--primary)");
+  expect(critical).toBe("var(--destructive)");
+  // The strip lives in BB's footer, outside the @scope that guards the plugin's
+  // own utilities, so it can only borrow classes BB itself ships — and BB ships
+  // no amber. A class-based warning fill renders transparent, reading as an
+  // empty bar on the account closest to running out, so the colour is literal.
+  expect(warning).toMatch(/^oklch\(/u);
+  expect(new Set([normal, warning, critical]).size).toBe(3);
 });
 
 test("footerBars off hides the strip without leaving bars behind", async () => {
