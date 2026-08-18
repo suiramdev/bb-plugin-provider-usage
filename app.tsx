@@ -7,7 +7,7 @@
 //
 // The sidebar footer strip is registered at the bottom as a content script,
 // because BB's footer slot is host-rendered chrome rather than a component.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type {
@@ -60,18 +60,21 @@ const CREDENTIAL_FIELDS: Record<
   CredentialType,
   { label: string; placeholder: string; hint: string }
 > = {
+  // Each label names the value being typed, never the source it came from: the
+  // source is what the select above already says, and repeating it there and
+  // here read as a stutter ("Profile directory / Profile directory").
   "profile-dir": {
-    label: "Profile directory",
+    label: "Directory path",
     placeholder: "/Users/me/.claude-work",
     hint: "A harness config directory (CLAUDE_CONFIG_DIR, CODEX_HOME, or a Cursor config folder). Its credentials are re-read on every refresh, so the harness keeps owning the tokens.",
   },
   keychain: {
-    label: "macOS keychain service",
+    label: "Keychain service",
     placeholder: "Claude Code-credentials-7af6b1a1",
     hint: "A keychain entry on the machine running BB. Claude Code writes one per signed-in profile.",
   },
   token: {
-    label: "OAuth access token",
+    label: "Access token",
     placeholder: "sk-ant-oat01-…",
     hint: "Used as-is and never refreshed, so the account reports as expired once the token ages out.",
   },
@@ -166,11 +169,14 @@ function AccountRow({
     .filter((part): part is string => Boolean(part))
     .join(" · ");
   return (
-    <div className="rounded-lg border border-border p-3">
+    // No box of its own: BB wraps every settings section in a bordered surface,
+    // so a bordered row here would be a card inside a card. The list's dividers
+    // separate accounts instead.
+    <li className="py-3 first:pt-0 last:pb-0">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <span className="truncate text-sm font-medium">{account.label}</span>
+            <p className="truncate text-sm font-medium">{account.label}</p>
             {account.source === "custom" ? (
               <Badge variant="secondary">Added</Badge>
             ) : null}
@@ -210,7 +216,7 @@ function AccountRow({
       ) : account.message ? (
         <p className="mt-2 text-xs text-muted-foreground">{account.message}</p>
       ) : null}
-    </div>
+    </li>
   );
 }
 
@@ -547,6 +553,12 @@ function ManualConnect({
   );
 
   const field = CREDENTIAL_FIELDS[credentialType];
+  // Ids, not indexes: three provider sections mount their own copy of this
+  // form, and a duplicated id would point every label at the first one.
+  const credentialFieldId = useId();
+  const accountIdFieldId = useId();
+  const sourceLabelId = useId();
+  const sourceTriggerId = useId();
 
   return (
     <div className="space-y-3">
@@ -561,11 +573,11 @@ function ManualConnect({
             No other {PROVIDER_LABELS[kind]} profile found.
           </p>
         ) : (
-          <ul className="space-y-1.5">
+          <ul className="divide-y divide-border">
             {candidates.map((candidate) => (
               <li
                 key={`${candidate.kind}:${candidate.detail}`}
-                className="flex items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5"
+                className="flex items-center justify-between gap-2 py-2 first:pt-0 last:pb-0"
               >
                 <div className="min-w-0">
                   <p className="truncate text-xs font-medium">
@@ -599,36 +611,67 @@ function ManualConnect({
         <h4 className="text-xs font-medium text-muted-foreground">
           Use an existing credential
         </h4>
-        <Select
-          value={credentialType}
-          onValueChange={(next) => {
-            setCredentialType(next as CredentialType);
-            setCredentialValue("");
-          }}
-        >
-          <SelectTrigger aria-label="Credential source">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="profile-dir">Profile directory</SelectItem>
-            <SelectItem value="keychain">macOS keychain</SelectItem>
-            <SelectItem value="token">Access token</SelectItem>
-          </SelectContent>
-        </Select>
-        <Input
-          value={credentialValue}
-          onChange={(event) => setCredentialValue(event.target.value)}
-          placeholder={field.placeholder}
-          aria-label={field.label}
-          type={credentialType === "token" ? "password" : "text"}
-        />
-        {credentialType === "token" && kind === "codex" ? (
+        <div className="space-y-1.5">
+          <span
+            id={sourceLabelId}
+            className="block text-xs font-medium text-foreground"
+          >
+            Credential source
+          </span>
+          <Select
+            value={credentialType}
+            onValueChange={(next) => {
+              setCredentialType(next as CredentialType);
+              setCredentialValue("");
+            }}
+          >
+            {/* The trigger names its own content as well as its label, so a
+                reader hears the chosen source and not just the field: an
+                `aria-label` alone would replace the value it is meant to
+                describe. */}
+            <SelectTrigger
+              id={sourceTriggerId}
+              aria-labelledby={`${sourceLabelId} ${sourceTriggerId}`}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="profile-dir">Profile directory</SelectItem>
+              <SelectItem value="keychain">macOS keychain</SelectItem>
+              <SelectItem value="token">Pasted token</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="space-y-1.5">
+          <label
+            htmlFor={credentialFieldId}
+            className="block text-xs font-medium text-foreground"
+          >
+            {field.label}
+          </label>
           <Input
-            value={accountId}
-            onChange={(event) => setAccountId(event.target.value)}
-            placeholder="ChatGPT account id (optional)"
-            aria-label="ChatGPT account id"
+            id={credentialFieldId}
+            value={credentialValue}
+            onChange={(event) => setCredentialValue(event.target.value)}
+            placeholder={field.placeholder}
+            type={credentialType === "token" ? "password" : "text"}
           />
+        </div>
+        {credentialType === "token" && kind === "codex" ? (
+          <div className="space-y-1.5">
+            <label
+              htmlFor={accountIdFieldId}
+              className="block text-xs font-medium text-foreground"
+            >
+              ChatGPT account id (optional)
+            </label>
+            <Input
+              id={accountIdFieldId}
+              value={accountId}
+              onChange={(event) => setAccountId(event.target.value)}
+              placeholder="acct_…"
+            />
+          </div>
         ) : null}
         <p className="text-[11px] text-muted-foreground">{field.hint}</p>
         <Button
@@ -672,6 +715,7 @@ function AddAccountDialog({
 }) {
   const [label, setLabel] = useState(suggestedLabel);
   const [showManual, setShowManual] = useState(false);
+  const labelFieldId = useId();
 
   useEffect(() => {
     if (open) {
@@ -700,12 +744,20 @@ function AddAccountDialog({
         </DialogHeader>
 
         <div className="space-y-4">
-          <Input
-            value={label}
-            onChange={(event) => setLabel(event.target.value)}
-            placeholder={suggestedLabel}
-            aria-label="Account label"
-          />
+          <div className="space-y-1.5">
+            <label
+              htmlFor={labelFieldId}
+              className="block text-xs font-medium text-foreground"
+            >
+              Account label
+            </label>
+            <Input
+              id={labelFieldId}
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+              placeholder={suggestedLabel}
+            />
+          </div>
           <ProviderSignIn
             kind={kind}
             label={label.trim() || suggestedLabel}
@@ -765,13 +817,13 @@ function ProviderSection({ kind }: { kind: ProviderKind }) {
   return (
     <div className="space-y-3">
       {accounts.length === 0 ? (
-        <p className="rounded-lg border border-border p-3 text-xs text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           {snapshot === null
             ? "Loading usage…"
             : `No ${PROVIDER_LABELS[kind]} account is reporting usage. Sign in below, or on a connected machine with its CLI.`}
         </p>
       ) : (
-        <div className="space-y-2">
+        <ul className="divide-y divide-border">
           {accounts.map((account) => (
             <AccountRow
               key={account.key}
@@ -791,7 +843,7 @@ function ProviderSection({ kind }: { kind: ProviderKind }) {
               }
             />
           ))}
-        </div>
+        </ul>
       )}
 
       <Button size="sm" variant="outline" onClick={() => setIsAdding(true)}>
