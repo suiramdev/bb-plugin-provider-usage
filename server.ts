@@ -126,6 +126,8 @@ const snapshotSchema = z.object({
   generatedAt: z.number(),
   displayMode: z.enum(["used", "remaining"]),
   showDisconnected: z.boolean(),
+  /** What the sidebar footer strip draws, so page code needs no extra call. */
+  footerBars: z.enum(["off", "account", "window"]),
   accounts: z.array(accountUsageSchema),
   connectedAccounts: z.array(
     z.object({
@@ -178,8 +180,14 @@ export const rpcContract = defineRpcContract({
     input: z.object({ id: z.string().min(1) }).strict(),
     output: z.object({ snapshot: snapshotSchema }),
   },
-  setDisplayMode: {
-    input: z.object({ displayMode: z.enum(["used", "remaining"]) }).strict(),
+  /** Writes this plugin's own presentation settings from its UI. */
+  updateDisplay: {
+    input: z
+      .object({
+        displayMode: z.enum(["used", "remaining"]).optional(),
+        footerBars: z.enum(["off", "account", "window"]).optional(),
+      })
+      .strict(),
     output: z.object({ snapshot: snapshotSchema }),
   },
 });
@@ -348,6 +356,14 @@ export default async function plugin(bb: BbPluginApi) {
         "Bars report percent used by default. Switch to remaining to read what is still left in each window.",
       options: ["used", "remaining"],
       default: "used",
+    },
+    footerBars: {
+      type: "select",
+      label: "Sidebar footer bars",
+      description:
+        "Draw usage bars in the app sidebar footer: one per account, one per window, or none.",
+      options: ["account", "window", "off"],
+      default: "account",
     },
     refreshMinutes: {
       type: "select",
@@ -751,18 +767,35 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }
 
+  /**
+   * The presentation settings every snapshot carries, narrowed from the plain
+   * strings a `select` descriptor stores.
+   */
+  async function displaySettings(): Promise<
+    Pick<UsageSnapshot, "displayMode" | "showDisconnected" | "footerBars">
+  > {
+    const values = await settings.get();
+    return {
+      displayMode: values.displayMode === "remaining" ? "remaining" : "used",
+      showDisconnected: values.showDisconnected,
+      footerBars:
+        values.footerBars === "off" || values.footerBars === "window"
+          ? values.footerBars
+          : "account",
+    };
+  }
+
   async function collectSnapshot(): Promise<UsageSnapshot> {
     const now = Date.now();
-    const [values, defaults, customs, stored] = await Promise.all([
-      settings.get(),
+    const [display, defaults, customs, stored] = await Promise.all([
+      displaySettings(),
       collectDefaultAccounts(now),
       collectCustomAccounts(now),
       listStoredAccounts(),
     ]);
     const snapshot: UsageSnapshot = {
       generatedAt: now,
-      displayMode: values.displayMode === "remaining" ? "remaining" : "used",
-      showDisconnected: values.showDisconnected,
+      ...display,
       accounts: sortAccounts([...defaults, ...customs]),
       connectedAccounts: stored.map((account) => ({
         id: account.id,
@@ -777,19 +810,14 @@ export default async function plugin(bb: BbPluginApi) {
     return snapshot;
   }
 
-  /** Cached snapshot, re-reading the live display settings on top of it. */
+  /** Cached snapshot, re-reading the live presentation settings on top of it. */
   async function readSnapshot(): Promise<UsageSnapshot | null> {
     const cached = await bb.storage.kv.get<unknown>(SNAPSHOT_KEY);
     const parsed = snapshotSchema.safeParse(cached);
     if (!parsed.success) {
       return null;
     }
-    const values = await settings.get();
-    return {
-      ...parsed.data,
-      displayMode: values.displayMode === "remaining" ? "remaining" : "used",
-      showDisconnected: values.showDisconnected,
-    };
+    return { ...parsed.data, ...(await displaySettings()) };
   }
 
   let inFlight: Promise<UsageSnapshot> | null = null;
@@ -949,16 +977,15 @@ export default async function plugin(bb: BbPluginApi) {
       bb.realtime.publish(REALTIME_CHANNEL, { reason: "disconnected" });
       return { snapshot };
     },
-    async setDisplayMode({ displayMode }) {
+    async updateDisplay(values) {
       await bb.sdk.plugins.updateSettings({
         pluginId: bb.pluginId,
-        values: { displayMode },
+        values: { ...values },
       });
-      const cached = await readSnapshot();
-      const snapshot: UsageSnapshot = cached
-        ? { ...cached, displayMode }
-        : { ...(await refreshSnapshot()), displayMode };
-      bb.realtime.publish(REALTIME_CHANNEL, { reason: "display-mode" });
+      // Settings are stored, so the cached snapshot re-reads them on the way
+      // out; only a cold cache needs a full collection.
+      const snapshot = (await readSnapshot()) ?? (await refreshSnapshot());
+      bb.realtime.publish(REALTIME_CHANNEL, { reason: "display" });
       return { snapshot };
     },
   });
@@ -981,18 +1008,18 @@ export default async function plugin(bb: BbPluginApi) {
           bb.log.warn(`usage refresh failed: ${errorMessage(error)}`);
         }
         const { refreshMinutes } = await settings.get();
-        const delayMs = Number(refreshMinutes) * 60_000;
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, delayMs);
-          signal.addEventListener(
-            "abort",
-            () => {
-              clearTimeout(timer);
-              resolve();
-            },
-            { once: true },
-          );
-        });
+        // Sleeps must wake on abort, or a reload reports "service did not stop".
+        const sleep = Promise.withResolvers<void>();
+        const timer = setTimeout(sleep.resolve, Number(refreshMinutes) * 60_000);
+        signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            sleep.resolve();
+          },
+          { once: true },
+        );
+        await sleep.promise;
       }
     },
   });

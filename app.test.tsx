@@ -1,0 +1,194 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { Mock } from "vitest";
+import {
+  loadPluginApp,
+  mountPluginContentScripts,
+} from "@get-bb/plugin-sdk/testing/app";
+import { FOOTER_REFRESH_EVENT } from "./lib/footer-strip";
+import type { UsageSnapshot } from "./server";
+
+const SNAPSHOT: UsageSnapshot = {
+  generatedAt: Date.parse("2026-08-18T10:00:00Z"),
+  displayMode: "used",
+  showDisconnected: false,
+  footerBars: "account",
+  accounts: [
+    {
+      key: "default:host_1:claude",
+      source: "default",
+      kind: "claude",
+      label: "Claude",
+      hostId: "host_1",
+      hostName: "MacBook",
+      accountEmail: "me@example.com",
+      planLabel: "Team",
+      status: "ok",
+      message: null,
+      windows: [
+        {
+          label: "Current session",
+          usedPercent: 7,
+          resetsAt: "2026-08-18T13:00:00Z",
+        },
+        { label: "Weekly limit", usedPercent: 94, resetsAt: null },
+      ],
+      fetchedAt: Date.parse("2026-08-18T10:00:00Z"),
+    },
+    {
+      key: "default:host_1:codex",
+      source: "default",
+      kind: "codex",
+      label: "Codex",
+      hostId: "host_1",
+      hostName: "MacBook",
+      accountEmail: null,
+      planLabel: null,
+      status: "unauthenticated",
+      message: null,
+      windows: [],
+      fetchedAt: Date.parse("2026-08-18T10:00:00Z"),
+    },
+  ],
+  connectedAccounts: [],
+};
+
+function footerStrip(): HTMLElement | null {
+  return document.querySelector<HTMLElement>("[data-provider-usage-footer-bars]");
+}
+
+function barWidths(): string[] {
+  return Array.from(
+    document.querySelectorAll<HTMLElement>(
+      "[data-provider-usage-footer-bars] span > span",
+    ),
+    (fill) => fill.style.width,
+  );
+}
+
+let snapshot: UsageSnapshot;
+let fetchMock: Mock;
+let mounted: Awaited<ReturnType<typeof mountPluginContentScripts>> | null = null;
+
+beforeEach(() => {
+  snapshot = structuredClone(SNAPSHOT);
+  fetchMock = vi.fn(async (input: unknown) => {
+    expect(String(input)).toBe("/api/v1/plugins/provider-usage/rpc/snapshot");
+    return new Response(JSON.stringify({ ok: true, result: snapshot }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  document.body.innerHTML = `
+    <div data-sidebar="footer">
+      <div data-testid="footer-actions">
+        <button data-testid="plugin-sidebar-footer-action-provider-usage-usage">Usage</button>
+      </div>
+    </div>`;
+});
+
+// Teardown runs even when an assertion fails, so a live script from one test
+// can never re-attach itself into the next test's footer.
+afterEach(async () => {
+  await mounted?.lifecycle.dispose();
+  mounted = null;
+  document.body.innerHTML = "";
+  vi.unstubAllGlobals();
+});
+
+async function mountFooterBars() {
+  const app = await loadPluginApp(() => import("./app"));
+  mounted = await mountPluginContentScripts(app, {
+    pluginId: "provider-usage",
+    generation: 1,
+  });
+  await vi.waitFor(() => expect(barWidths().length).toBeGreaterThan(0));
+  return mounted;
+}
+
+test("the strip draws one bar per account above the host action row", async () => {
+  await mountFooterBars();
+
+  const footer = document.querySelector('[data-sidebar="footer"]');
+  expect(footer?.firstElementChild).toBe(footerStrip());
+  // Only the reporting account, and only its busiest window.
+  expect(barWidths()).toEqual(["94%"]);
+  const button = footerStrip()?.querySelector("button");
+  expect(button?.getAttribute("aria-label")).toBe(
+    "Claude — Weekly limit: 94% used",
+  );
+  // One row per account, so the row names the account.
+  expect(footerStrip()?.textContent).toBe("Claude94%");
+});
+
+test("a bar click opens the plugin page through the host's own footer action", async () => {
+  await mountFooterBars();
+  const hostButton = document.querySelector<HTMLButtonElement>(
+    '[data-testid="plugin-sidebar-footer-action-provider-usage-usage"]',
+  );
+  const clicks = vi.fn();
+  hostButton?.addEventListener("click", clicks);
+
+  footerStrip()?.querySelector("button")?.click();
+  expect(clicks).toHaveBeenCalledTimes(1);
+});
+
+test("per-window mode names the windows and follows the remaining mode", async () => {
+  snapshot.footerBars = "window";
+  snapshot.displayMode = "remaining";
+  await mountFooterBars();
+
+  expect(barWidths()).toEqual(["93%", "6%"]);
+  expect(footerStrip()?.textContent).toBe("Session93%Week6%");
+});
+
+test("footerBars off hides the strip without leaving bars behind", async () => {
+  snapshot.footerBars = "off";
+  const app = await loadPluginApp(() => import("./app"));
+  mounted = await mountPluginContentScripts(app, {
+    pluginId: "provider-usage",
+    generation: 1,
+  });
+
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+  expect(footerStrip()?.hidden).toBe(true);
+  expect(barWidths()).toEqual([]);
+});
+
+test("an in-page refresh event repaints from the plugin's own surfaces", async () => {
+  await mountFooterBars();
+  expect(barWidths()).toEqual(["94%"]);
+
+  snapshot.accounts[0]!.windows[1]!.usedPercent = 12;
+  window.dispatchEvent(new Event(FOOTER_REFRESH_EVENT));
+  // 12% is now below the session window, so the per-account row switches to it.
+  await vi.waitFor(() => expect(barWidths()).toEqual(["12%"]));
+});
+
+test("the strip returns when the host remounts the footer", async () => {
+  await mountFooterBars();
+
+  document.body.innerHTML = `<div data-sidebar="footer"></div>`;
+  expect(footerStrip()).toBeNull();
+  await vi.waitFor(() => expect(footerStrip()).not.toBeNull());
+  expect(barWidths()).toEqual(["94%"]);
+});
+
+test("disposal removes every node it added", async () => {
+  const scripts = await mountFooterBars();
+  await scripts.lifecycle.dispose();
+  mounted = null;
+
+  expect(footerStrip()).toBeNull();
+  expect(
+    document.querySelector('[data-sidebar="footer"]')?.children,
+  ).toHaveLength(1);
+
+  // A repaint trigger after disposal must not resurrect anything.
+  window.dispatchEvent(new Event(FOOTER_REFRESH_EVENT));
+  const settled = Promise.withResolvers<void>();
+  setTimeout(settled.resolve, 20);
+  await settled.promise;
+  expect(footerStrip()).toBeNull();
+});

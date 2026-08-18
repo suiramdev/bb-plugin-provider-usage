@@ -6,7 +6,7 @@
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
     "lib": [
-      "ES2022",
+      "ES2024",
       "DOM"
     ],
     "types": [
@@ -24,6 +24,8 @@
     "server.ts",
     "server.test.ts",
     "app.tsx",
+    "app.test.tsx",
+    "sidebar-footer-bars.ts",
     "components",
     "lib",
     "hooks",

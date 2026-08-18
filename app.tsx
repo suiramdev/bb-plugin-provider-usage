@@ -17,6 +17,11 @@ import type {
   UsageSnapshot,
 } from "./server";
 import {
+  FOOTER_REFRESH_EVENT,
+  type FooterBarsMode,
+} from "./lib/footer-strip";
+import { mountSidebarFooterBars } from "./sidebar-footer-bars";
+import {
   PROVIDER_LABELS,
   barPercent,
   formatBarValue,
@@ -414,14 +419,26 @@ function UsageSection() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
 
+  /**
+   * Also nudges the sidebar footer strip: it is a content script with no
+   * access to plugin hooks, so this in-page event is how it learns that the
+   * user just changed something here.
+   */
+  const applySnapshot = useCallback((next: UsageSnapshot) => {
+    setSnapshot(next);
+    window.dispatchEvent(new Event(FOOTER_REFRESH_EVENT));
+  }, []);
+
   const load = useCallback(
     async (refresh: boolean) => {
-      setSnapshot(
-        await rpc.call("snapshot", refresh ? { refresh: true } : {}),
-      );
+      applySnapshot(await rpc.call("snapshot", refresh ? { refresh: true } : {}));
     },
-    [rpc],
+    [applySnapshot, rpc],
   );
+
+  const reportError = useCallback((error: unknown) => {
+    toast.error(error instanceof Error ? error.message : String(error));
+  }, []);
 
   useEffect(() => {
     void load(false);
@@ -432,6 +449,7 @@ function UsageSection() {
   });
 
   const mode: DisplayMode = snapshot?.displayMode ?? "used";
+  const footerBars: FooterBarsMode = snapshot?.footerBars ?? "account";
   const visible = (snapshot?.accounts ?? []).filter(
     (account) => account.status === "ok" || (snapshot?.showDisconnected ?? false),
   );
@@ -444,16 +462,33 @@ function UsageSection() {
         </p>
         <div className="flex items-center gap-2">
           <Select
+            value={footerBars}
+            onValueChange={(next) => {
+              void rpc
+                .call("updateDisplay", { footerBars: next as FooterBarsMode })
+                .then((result) => applySnapshot(result.snapshot))
+                .catch(reportError);
+            }}
+          >
+            <SelectTrigger
+              className="h-8 w-[10.5rem]"
+              aria-label="Footer bars mode"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="account">Footer: per account</SelectItem>
+              <SelectItem value="window">Footer: per window</SelectItem>
+              <SelectItem value="off">Footer: off</SelectItem>
+            </SelectContent>
+          </Select>
+          <Select
             value={mode}
             onValueChange={(next) => {
               void rpc
-                .call("setDisplayMode", { displayMode: next as DisplayMode })
-                .then((result) => setSnapshot(result.snapshot))
-                .catch((error: unknown) => {
-                  toast.error(
-                    error instanceof Error ? error.message : String(error),
-                  );
-                });
+                .call("updateDisplay", { displayMode: next as DisplayMode })
+                .then((result) => applySnapshot(result.snapshot))
+                .catch(reportError);
             }}
           >
             <SelectTrigger
@@ -474,11 +509,7 @@ function UsageSection() {
             onClick={() => {
               setIsRefreshing(true);
               void load(true)
-                .catch((error: unknown) => {
-                  toast.error(
-                    error instanceof Error ? error.message : String(error),
-                  );
-                })
+                .catch(reportError)
                 .finally(() => setIsRefreshing(false));
             }}
           >
@@ -505,14 +536,8 @@ function UsageSection() {
                       const id = account.key.slice("custom:".length);
                       void rpc
                         .call("disconnectAccount", { id })
-                        .then((result) => setSnapshot(result.snapshot))
-                        .catch((error: unknown) => {
-                          toast.error(
-                            error instanceof Error
-                              ? error.message
-                              : String(error),
-                          );
-                        });
+                        .then((result) => applySnapshot(result.snapshot))
+                        .catch(reportError);
                     }
                   : null
               }
@@ -532,7 +557,7 @@ function UsageSection() {
       <ConnectDialog
         open={isConnecting}
         onOpenChange={setIsConnecting}
-        onConnected={setSnapshot}
+        onConnected={applySnapshot}
       />
     </div>
   );
@@ -552,5 +577,13 @@ export default definePluginApp((app) => {
     title: "AI provider usage",
     icon: "ChartColumn",
     run: ({ openSettings }) => openSettings(),
+  });
+
+  // The footer slot itself is host-rendered chrome, so the live bars are drawn
+  // by a content script that owns its own DOM inside BB's sidebar footer.
+  app.contentScripts.register({
+    id: "sidebar-footer-bars",
+    mount: ({ pluginId, signal }) =>
+      mountSidebarFooterBars({ pluginId, signal }),
   });
 });
