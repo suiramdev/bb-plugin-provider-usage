@@ -18,6 +18,36 @@ const CLAUDE_PROFILE = JSON.stringify({
   },
 });
 
+const CODEX_USAGE = {
+  plan_type: "pro",
+  rate_limit: {
+    primary_window: { used_percent: 21, limit_window_seconds: 300 },
+    secondary_window: { used_percent: 55, limit_window_seconds: 604_800 },
+  },
+};
+
+/** A ChatGPT credential file, with the account id inside the access token. */
+const CODEX_AUTH = JSON.stringify({
+  tokens: {
+    access_token: `header.${Buffer.from(
+      JSON.stringify({
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct-signed-in" },
+        email: "new@example.com",
+      }),
+    ).toString("base64url")}.signature`,
+  },
+});
+
+// Captured from `codex login --device-auth`.
+const CODEX_DEVICE_OUTPUT = `Follow these steps to sign in with ChatGPT using device code authorization:
+
+1. Open this link in your browser and sign in to your account
+   https://auth.openai.com/codex/device
+
+2. Enter this one-time code (expires in 15 minutes)
+   QWER-1234
+`;
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -39,6 +69,30 @@ function usageLimitsFixture() {
     claudeCode: { status: "unauthenticated" as const },
     cursor: { status: "not_installed" as const },
   };
+}
+
+/** Files the stubbed host serves; a login test makes credentials appear. */
+let hostFiles: Record<string, string>;
+/** Profile directories the plugin cleaned up. */
+let removedPaths: string[];
+
+interface FakeTerminal {
+  id: string;
+  command: string;
+  output: string;
+  status: "running" | "exited";
+  input: string[];
+  closed: boolean;
+}
+
+let terminals: FakeTerminal[];
+
+function lastTerminal(): FakeTerminal {
+  const terminal = terminals.at(-1);
+  if (!terminal) {
+    throw new Error("no terminal was created");
+  }
+  return terminal;
 }
 
 function createHost() {
@@ -68,22 +122,7 @@ function createHost() {
       },
       files: {
         read: async ({ path }: { path: string }) => {
-          const files: Record<string, string> = {
-            "/Users/me/.claude-work/.credentials.json": CLAUDE_PROFILE,
-            "/Users/me/.claude-work/.claude.json": JSON.stringify({
-              oauthAccount: { emailAddress: "work@example.com" },
-            }),
-            "/Users/me/.claude/.credentials.json": CLAUDE_PROFILE,
-            // The default profile's real config sits beside the directory; a
-            // stale copy inside it must lose.
-            "/Users/me/.claude.json": JSON.stringify({
-              oauthAccount: { emailAddress: "default@example.com" },
-            }),
-            "/Users/me/.claude/.claude.json": JSON.stringify({
-              oauthAccount: { emailAddress: "stale@example.com" },
-            }),
-          };
-          const content = files[path];
+          const content = hostFiles[path];
           if (content === undefined) {
             throw new Error(`no such file: ${path}`);
           }
@@ -94,6 +133,68 @@ function createHost() {
             sizeBytes: content.length,
           };
         },
+        mkdir: async () => ({ created: true }),
+        remove: async ({ path }: { path: string }) => {
+          removedPaths.push(path);
+          return { removed: true };
+        },
+      },
+      terminals: {
+        create: async ({
+          start,
+        }: {
+          start?: { mode: "shell" } | { mode: "command"; command: string };
+        }) => {
+          const terminal: FakeTerminal = {
+            id: `term_${terminals.length + 1}`,
+            command: start?.mode === "command" ? start.command : "",
+            output: "",
+            status: "running",
+            input: [],
+            closed: false,
+          };
+          terminals.push(terminal);
+          return { id: terminal.id, status: terminal.status };
+        },
+        get: async ({ terminalId }: { terminalId: string }) => {
+          const terminal = terminals.find((entry) => entry.id === terminalId);
+          return { id: terminalId, status: terminal?.status ?? "exited" };
+        },
+        output: async ({ terminalId }: { terminalId: string }) => {
+          const terminal = terminals.find((entry) => entry.id === terminalId);
+          return {
+            chunks: [
+              {
+                seq: 1,
+                dataBase64: Buffer.from(terminal?.output ?? "", "utf8").toString(
+                  "base64",
+                ),
+              },
+            ],
+            nextSeq: 2,
+            truncated: false,
+          };
+        },
+        input: async ({
+          terminalId,
+          dataBase64,
+        }: {
+          terminalId: string;
+          dataBase64: string;
+        }) => {
+          terminals
+            .find((entry) => entry.id === terminalId)
+            ?.input.push(Buffer.from(dataBase64, "base64").toString("utf8"));
+          return { id: terminalId, status: "running" };
+        },
+        close: async ({ terminalId }: { terminalId: string }) => {
+          const terminal = terminals.find((entry) => entry.id === terminalId);
+          if (terminal) {
+            terminal.closed = true;
+            terminal.status = "exited";
+          }
+          return { id: terminalId, status: "exited" };
+        },
       },
       plugins: { updateSettings: async () => ({}) },
     },
@@ -103,10 +204,30 @@ function createHost() {
 let fetchMock: Mock;
 
 beforeEach(() => {
+  terminals = [];
+  removedPaths = [];
+  hostFiles = {
+    "/Users/me/.claude-work/.credentials.json": CLAUDE_PROFILE,
+    "/Users/me/.claude-work/.claude.json": JSON.stringify({
+      oauthAccount: { emailAddress: "work@example.com" },
+    }),
+    "/Users/me/.claude/.credentials.json": CLAUDE_PROFILE,
+    // The default profile's real config sits beside the directory; a stale copy
+    // inside it must lose.
+    "/Users/me/.claude.json": JSON.stringify({
+      oauthAccount: { emailAddress: "default@example.com" },
+    }),
+    "/Users/me/.claude/.claude.json": JSON.stringify({
+      oauthAccount: { emailAddress: "stale@example.com" },
+    }),
+  };
   fetchMock = vi.fn(async (input: unknown) => {
     const url = String(input);
     if (url.startsWith("https://api.anthropic.com/api/oauth/usage")) {
       return jsonResponse(CLAUDE_USAGE);
+    }
+    if (url.startsWith("https://chatgpt.com/backend-api/wham/usage")) {
+      return jsonResponse(CODEX_USAGE);
     }
     throw new Error(`unexpected fetch: ${url}`);
   });
@@ -364,4 +485,219 @@ test("the poller refreshes and signals the frontend", async () => {
   });
 
   await harness.lifecycle.dispose();
+});
+
+interface LoginStatus {
+  state: string;
+  url: string | null;
+  userCode: string | null;
+  message: string | null;
+  snapshot: UsageSnapshot | null;
+}
+
+test("the Codex sign-in runs the CLI's device flow and connects what it writes", async () => {
+  const { bb, harness } = createHost();
+  await plugin(bb);
+
+  const begun = (await harness.behavior.callRpc("beginLogin", {
+    kind: "codex",
+    label: "Codex (personal)",
+    hostId: "host_1",
+  })) as { loginId: string; profileDirectory: string; summary: string };
+
+  // The provider's own CLI performs the OAuth exchange, against an isolated
+  // profile so the machine's existing sign-in is untouched.
+  expect(begun.profileDirectory).toMatch(
+    /^\/Users\/me\/\.bb-provider-usage\/codex-login_/u,
+  );
+  expect(lastTerminal().command).toBe(
+    `CODEX_HOME='${begun.profileDirectory}' codex login --device-auth`,
+  );
+
+  lastTerminal().output = CODEX_DEVICE_OUTPUT;
+  const waiting = (await harness.behavior.callRpc("loginStatus", {
+    loginId: begun.loginId,
+  })) as LoginStatus;
+  expect(waiting).toMatchObject({
+    state: "awaiting-approval",
+    url: "https://auth.openai.com/codex/device",
+    userCode: "QWER-1234",
+  });
+
+  // The CLI finishes the exchange itself and writes its credential file.
+  hostFiles[`${begun.profileDirectory}/auth.json`] = CODEX_AUTH;
+  lastTerminal().status = "exited";
+  const connected = (await harness.behavior.callRpc("loginStatus", {
+    loginId: begun.loginId,
+  })) as LoginStatus;
+
+  expect(connected.state).toBe("connected");
+  expect(lastTerminal().closed).toBe(true);
+  const added = connected.snapshot?.accounts.find(
+    (account) => account.source === "custom",
+  );
+  expect(added).toMatchObject({
+    kind: "codex",
+    label: "Codex (personal)",
+    status: "ok",
+    planLabel: "Pro",
+    accountEmail: "new@example.com",
+  });
+  expect(added?.windows.map((usageWindow) => usageWindow.usedPercent)).toEqual([
+    21, 55,
+  ]);
+  expect(connected.snapshot?.connectedAccounts[0]).toMatchObject({
+    credentialType: "profile-dir",
+    credentialHint: begun.profileDirectory,
+  });
+  // The connected account reads its credential from that directory, so it stays.
+  expect(removedPaths).toEqual([]);
+
+  await harness.lifecycle.dispose();
+});
+
+test("the Claude sign-in asks for the browser's code and stores the printed token", async () => {
+  const { bb, harness } = createHost();
+  await plugin(bb);
+
+  const begun = (await harness.behavior.callRpc("beginLogin", {
+    kind: "claude",
+    label: "Claude (work)",
+    hostId: "host_1",
+  })) as { loginId: string; profileDirectory: string };
+  expect(lastTerminal().command).toBe(
+    `CLAUDE_CONFIG_DIR='${begun.profileDirectory}' claude setup-token`,
+  );
+
+  // The TUI fills its 120 columns, wraps mid-URL, repeats the URL inside an
+  // OSC 8 hyperlink escape, and drops the spaces between words.
+  const authorizeUrl =
+    "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Ainference&state=lQsKeIc8";
+  const wrapped = `${authorizeUrl.slice(0, 118)}\r\n${authorizeUrl.slice(118)}`;
+  lastTerminal().output = `Browserdidn'topen?Usetheurlbelowtosignin\r\n\u001B]8;;${authorizeUrl}\u0007${wrapped}\u001B]8;;\u0007\r\nPastecodehereifprompted>`;
+  const awaitingCode = (await harness.behavior.callRpc("loginStatus", {
+    loginId: begun.loginId,
+  })) as LoginStatus;
+  expect(awaitingCode.state).toBe("awaiting-code");
+  expect(awaitingCode.url).toBe(authorizeUrl);
+
+  const sent = (await harness.behavior.callRpc("submitLoginCode", {
+    loginId: begun.loginId,
+    code: "abc123#state",
+  })) as { ok: boolean };
+  expect(sent.ok).toBe(true);
+  expect(lastTerminal().input).toEqual(["abc123#state\r"]);
+
+  lastTerminal().output +=
+    "\nSuccess! sk-ant-oat01-QQQQWWWWEEEERRRRTTTTYYYYUUUUIIII0000\n";
+  const connected = (await harness.behavior.callRpc("loginStatus", {
+    loginId: begun.loginId,
+  })) as LoginStatus;
+
+  expect(connected.state).toBe("connected");
+  expect(
+    connected.snapshot?.accounts.find((account) => account.source === "custom"),
+  ).toMatchObject({ kind: "claude", label: "Claude (work)", status: "ok" });
+  // The token itself never leaves the backend.
+  expect(connected.snapshot?.connectedAccounts[0]?.credentialHint).toBe(
+    "pasted token …0000",
+  );
+  const [, init] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
+  expect(new Headers(init.headers).get("Authorization")).toBe(
+    "Bearer sk-ant-oat01-QQQQWWWWEEEERRRRTTTTYYYYUUUUIIII0000",
+  );
+
+  await harness.lifecycle.dispose();
+});
+
+test("a sign-in that ends with nothing to connect fails and stores nothing", async () => {
+  const { bb, harness } = createHost();
+  await plugin(bb);
+
+  const begun = (await harness.behavior.callRpc("beginLogin", {
+    kind: "codex",
+    label: "Codex (abandoned)",
+    hostId: "host_1",
+  })) as { loginId: string; profileDirectory: string };
+  lastTerminal().status = "exited";
+
+  const failed = (await harness.behavior.callRpc("loginStatus", {
+    loginId: begun.loginId,
+  })) as LoginStatus;
+  expect(failed.state).toBe("failed");
+  expect(lastTerminal().closed).toBe(true);
+
+  const snapshot = (await harness.behavior.callRpc("snapshot", {})) as UsageSnapshot;
+  expect(snapshot.connectedAccounts).toEqual([]);
+  // Nothing was connected, so the isolated profile is not left behind.
+  expect(removedPaths).toEqual([begun.profileDirectory]);
+
+  // A settled sign-in is forgotten, so polling it again says so plainly.
+  const again = (await harness.behavior.callRpc("loginStatus", {
+    loginId: begun.loginId,
+  })) as LoginStatus;
+  expect(again.state).toBe("failed");
+  expect(again.message).toContain("no longer running");
+
+  await harness.lifecycle.dispose();
+});
+
+test("a signed-in account that cannot report usage is refused, not stored", async () => {
+  const { bb, harness } = createHost();
+  await plugin(bb);
+
+  const begun = (await harness.behavior.callRpc("beginLogin", {
+    kind: "codex",
+    label: "Codex (api key)",
+    hostId: "host_1",
+  })) as { loginId: string; profileDirectory: string };
+  // An API-key login has no subscription windows to report.
+  hostFiles[`${begun.profileDirectory}/auth.json`] = JSON.stringify({
+    auth_mode: "apikey",
+    OPENAI_API_KEY: "sk-proj-x",
+  });
+
+  const status = (await harness.behavior.callRpc("loginStatus", {
+    loginId: begun.loginId,
+  })) as LoginStatus;
+  expect(status.state).toBe("failed");
+  expect(status.message).toContain("API key");
+
+  const snapshot = (await harness.behavior.callRpc("snapshot", {})) as UsageSnapshot;
+  expect(snapshot.connectedAccounts).toEqual([]);
+  expect(removedPaths).toEqual([begun.profileDirectory]);
+
+  await harness.lifecycle.dispose();
+});
+
+test("cancelling, and reloading, close the terminal and drop the profile", async () => {
+  const { bb, harness } = createHost();
+  await plugin(bb);
+
+  const cancelled = (await harness.behavior.callRpc("beginLogin", {
+    kind: "cursor",
+    label: "Cursor (team)",
+    hostId: "host_1",
+  })) as { loginId: string; profileDirectory: string };
+  expect(lastTerminal().command).toContain("cursor-agent login");
+  expect(
+    (await harness.behavior.callRpc("cancelLogin", {
+      loginId: cancelled.loginId,
+    })) as { cancelled: boolean },
+  ).toEqual({ cancelled: true });
+  expect(lastTerminal().closed).toBe(true);
+  expect(removedPaths).toEqual([cancelled.profileDirectory]);
+
+  const dropped = (await harness.behavior.callRpc("beginLogin", {
+    kind: "codex",
+    label: "Codex (dropped)",
+    hostId: "host_1",
+  })) as { profileDirectory: string };
+  expect(lastTerminal().closed).toBe(false);
+  await harness.lifecycle.dispose();
+  expect(lastTerminal().closed).toBe(true);
+  expect(removedPaths).toEqual([
+    cancelled.profileDirectory,
+    dropped.profileDirectory,
+  ]);
 });

@@ -4,6 +4,7 @@ import type { Mock } from "vitest";
 import {
   loadPluginApp,
   mountPluginContentScripts,
+  renderSlot,
 } from "@get-bb/plugin-sdk/testing/app";
 import { FOOTER_REFRESH_EVENT } from "./lib/footer-strip";
 import type { UsageSnapshot } from "./server";
@@ -191,4 +192,73 @@ test("disposal removes every node it added", async () => {
   setTimeout(settled.resolve, 20);
   await settled.promise;
   expect(footerStrip()).toBeNull();
+});
+
+test("the page splits into a display section and one section per provider", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  expect(
+    app.settingsSections.map((section) => [section.id, section.title]),
+  ).toEqual([
+    ["display", "Provider usage"],
+    ["claude", "Claude"],
+    ["codex", "Codex"],
+    ["cursor", "Cursor"],
+  ]);
+});
+
+test("a provider section lists only its own accounts", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const claude = app.settingsSections.find((section) => section.id === "claude");
+  const codex = app.settingsSections.find((section) => section.id === "codex");
+
+  const claudeSlot = renderSlot(claude!, {}, { rpc: { snapshot: () => snapshot } });
+  await claudeSlot.findByText("Claude");
+  expect(claudeSlot.queryByText("Codex")).toBeNull();
+  await claudeSlot.findByText("Add new account");
+  claudeSlot.lifecycle.unmount();
+
+  // The signed-out Codex row is hidden like everywhere else, so the section
+  // explains itself instead of rendering an empty list.
+  const codexSlot = renderSlot(codex!, {}, { rpc: { snapshot: () => snapshot } });
+  await codexSlot.findByText(/No Codex account is reporting usage/u);
+  codexSlot.lifecycle.unmount();
+});
+
+test("Add new account offers that provider's own sign-in flow", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const codex = app.settingsSections.find((section) => section.id === "codex");
+  const slot = renderSlot(
+    codex!,
+    {},
+    {
+      rpc: {
+        snapshot: () => snapshot,
+        beginLogin: () => ({
+          loginId: "login_1",
+          profileDirectory: "/Users/me/.bb-provider-usage/codex-login_1",
+          summary: "device code summary",
+        }),
+        loginStatus: () => ({
+          state: "awaiting-approval",
+          url: "https://auth.openai.com/codex/device",
+          userCode: "QWER-1234",
+          message: null,
+          snapshot: null,
+        }),
+      },
+    },
+  );
+
+  (await slot.findByText("Add new account")).click();
+  const signIn = await slot.findByText("Sign in with Codex");
+  signIn.click();
+
+  // The provider's own device code and link are what the dialog shows.
+  await slot.findByText("QWER-1234");
+  await slot.findByText("https://auth.openai.com/codex/device");
+  expect(
+    slot.inspection.rpcCalls.map((call) => call.method),
+  ).toContain("beginLogin");
+
+  slot.lifecycle.unmount();
 });

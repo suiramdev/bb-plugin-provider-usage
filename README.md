@@ -7,9 +7,12 @@ see, drawn as percentage bars in one place: **Claude**, **Codex**, and
 - **Default accounts are detected, not configured.** Whatever Codex CLI, Claude
   Code, and Cursor are signed into — on every machine connected to BB — shows up
   on its own, using BB's provider-usage probe (`sdk.system.usageLimits`).
-- **Extra accounts are yours to add.** Point the plugin at a second profile
-  directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, a Cursor config folder), a macOS
-  keychain entry, or a pasted OAuth token, and it reports beside the defaults.
+- **Adding an account signs you in.** Each provider has its own section with an
+  **Add new account** button that runs that provider's own OAuth flow — OpenAI's
+  device authorization, Anthropic's PKCE sign-in, Cursor's browser session — into
+  an isolated profile, then tracks whatever it produced. Pointing at an existing
+  credential (profile directory, macOS keychain entry, pasted token) stays
+  available.
 - **The bars live in the sidebar footer**, one per account (or one per window),
   right above BB's footer action row — no panel to open, nothing to hover.
 - **Bars read `% used` by default**; a setting switches every bar to
@@ -28,7 +31,7 @@ bb plugin install https://github.com/suiramdev/bb-plugin-provider-usage
 Or track a release range:
 
 ```sh
-bb plugin install git:https://github.com/suiramdev/bb-plugin-provider-usage.git@^0.2.0
+bb plugin install git:https://github.com/suiramdev/bb-plugin-provider-usage.git@^0.3.0
 ```
 
 Requires BB `>= 0.38`. Installing from git runs `npm install --omit=dev` and
@@ -46,16 +49,25 @@ Cursor  ▬░░░░░░░░░░░░░░░░░░░   1%
 ```
 
 Each bar's tooltip carries the whole reading — `Claude — Weekly limit: 42% used ·
-Resets in 4d 21h` — and clicking one opens the plugin's page, where every
-account's windows are listed with plan, account email, and machine:
+Resets in 4d 21h` — and clicking one opens the plugin's page, which is split into
+a small display section and one section per provider:
 
 ```
-Claude — Team · me@example.com · MacBook Air
-  Current session    [#-------------------] 7% used · Resets in 3h 50m
-  Weekly limit       [########------------] 42% used · Resets in 4d 21h
+Provider usage   ← summary, % used / % remaining, footer bars, Refresh
 
-Cursor — Pro · MacBook Air
-  Plan usage         [--------------------] 1% used · Resets in 19d 1h
+Claude           ← Claude Code's account per machine + accounts you sign into
+  Claude — Team · me@example.com · MacBook Air
+    Current session    [#-------------------] 7% used · Resets in 3h 50m
+    Weekly limit       [########------------] 42% used · Resets in 4d 21h
+  [ Add new account ]
+
+Codex            ← Codex CLI's ChatGPT account per machine, same treatment
+  [ Add new account ]
+
+Cursor
+  Cursor — Pro · MacBook Air
+    Plan usage         [--------------------] 1% used · Resets in 19d 1h
+  [ Add new account ]
 ```
 
 Bars turn amber past 75% used and destructive past 90%, in either display mode —
@@ -87,13 +99,31 @@ bb plugin config provider-usage set displayMode remaining
 bb plugin config provider-usage set footerBars window
 ```
 
-## Connecting an extra account
+## Adding an account
 
-The **Connect another account** dialog lists what it can find — each harness's
-default profile directory per machine, plus the per-profile
-`Claude Code-credentials-*` keychain entries macOS accumulates when you sign
-into more than one Claude account — and takes a manual entry for anything else.
-The same thing from a terminal:
+**Add new account** in a provider's section runs that provider's own sign-in,
+against a fresh profile directory under `~/.bb-provider-usage/`, so the machine's
+existing harness sign-in is never touched:
+
+| Provider | Flow the button runs                             | What you do                                            |
+| -------- | ------------------------------------------------ | ------------------------------------------------------ |
+| Claude   | `claude setup-token` — Anthropic OAuth with PKCE | Open the link, approve, paste the code back            |
+| Codex    | `codex login --device-auth` — OpenAI device flow | Open the link, enter the one-time code; the CLI finishes |
+| Cursor   | `cursor-agent login` — Cursor browser session    | Open the link and approve                              |
+
+The dialog shows whatever the flow needs — the sign-in URL, the device code, or a
+field for the code the browser hands back — and reports `connected` only after the
+new credential has proved it can report usage. A flow that ends without an
+account removes its profile directory again, and closing the dialog, cancelling,
+or reloading the plugin ends the sign-in process with it.
+
+No OAuth client is re-implemented here: each provider's CLI performs its own
+token exchange and keeps owning the refresh cycle, which is why these are the
+exact flows those CLIs ship. Cursor keeps one session per machine, so signing in
+there replaces the machine's current Cursor session rather than adding a second.
+
+**Existing credentials** work too, from the same dialog's *connect an existing
+credential* path or from a terminal:
 
 ```sh
 # A second Claude profile directory (CLAUDE_CONFIG_DIR) on this machine
@@ -102,7 +132,7 @@ bb usage connect --kind claude --label "Claude (work)" --dir ~/.claude-work
 # A second ChatGPT account whose Codex home lives elsewhere
 bb usage connect --kind codex --label "Codex (personal)" --dir ~/.codex-personal
 
-# A macOS keychain entry
+# A macOS keychain entry — Claude Code writes one per signed-in profile
 bb usage connect --kind claude --label "Claude (alt)" \
   --keychain "Claude Code-credentials-7af6b1a1"
 
@@ -152,15 +182,19 @@ changes something.
 ```sh
 npm install --include=dev
 npm run typecheck
-npm test            # 55 tests: pure logic, the fake plugin host, and the footer strip in jsdom
+npm test            # 85 tests: pure logic, the fake plugin host, sign-in parsing, jsdom UI
 bb plugin install . # then `bb plugin dev` for the save → rebuild → reload loop
 ```
 
 | File                     | Role                                                                                  |
 | ------------------------ | ------------------------------------------------------------------------------------- |
-| `lib/`                   | Pure domain: bar math, credential parsing, response normalization, footer projection   |
-| `server.ts`              | Registrations, provider HTTP, host file/keychain reads, RPC, poller, `bb usage`         |
-| `app.tsx`                | Settings-page section, sidebar footer action, content-script registration              |
+| `lib/usage.ts`           | Bar math, tone thresholds, formatting, account sorting                                 |
+| `lib/credentials.ts`     | Parsers for each harness's credential file                                             |
+| `lib/normalize.ts`       | Provider usage responses → usage windows                                               |
+| `lib/footer-strip.ts`    | Projection of a snapshot into footer rows                                              |
+| `lib/login.ts`           | Sign-in commands, and reading URLs/codes/tokens out of raw terminal output             |
+| `server.ts`              | Registrations, provider HTTP, host file/keychain reads, RPC, sign-ins, poller, `bb usage` |
+| `app.tsx`                | Display section, one section per provider, footer action, content script               |
 | `sidebar-footer-bars.ts` | The footer strip's DOM: attach, paint, reattach, and complete teardown                 |
 
 ## License

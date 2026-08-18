@@ -33,6 +33,14 @@ import {
   type ProbeResult,
 } from "./lib/normalize";
 import {
+  LOGIN_TERMINAL_COLUMNS,
+  PROVIDER_LOGIN,
+  parseLoginOutput,
+  resolveLoginState,
+  type LoginProgress,
+  type LoginState,
+} from "./lib/login";
+import {
   PROVIDER_KINDS,
   PROVIDER_LABELS,
   sortAccounts,
@@ -54,6 +62,9 @@ const CLAUDE_USER_AGENT = "claude-code/2.1.0";
 const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const CURSOR_DASHBOARD_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService";
 const CLAUDE_KEYCHAIN_SERVICE_PREFIX = "Claude Code-credentials";
+const CURSOR_KEYCHAIN_SERVICE = "cursor-access-token";
+/** Isolated sign-in profiles live under the host's home, out of the way. */
+const PROFILE_PARENT_DIRECTORY = ".bb-provider-usage";
 
 const ACCOUNT_KEY_PREFIX = "account:";
 const SNAPSHOT_KEY = "snapshot";
@@ -189,6 +200,55 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     output: z.object({ snapshot: snapshotSchema }),
+  },
+  /**
+   * Starts the provider's own sign-in flow in an isolated profile directory.
+   * The provider's CLI performs the OAuth exchange; this plugin only shows what
+   * it prints and registers the credential it leaves behind.
+   */
+  beginLogin: {
+    input: z
+      .object({
+        kind: providerKindSchema,
+        label: z.string().min(1).max(60),
+        hostId: z.string().min(1).nullable(),
+      })
+      .strict(),
+    output: z.object({
+      loginId: z.string(),
+      profileDirectory: z.string(),
+      summary: z.string(),
+    }),
+  },
+  loginStatus: {
+    input: z.object({ loginId: z.string().min(1) }).strict(),
+    output: z.object({
+      state: z.enum([
+        "starting",
+        "awaiting-approval",
+        "awaiting-code",
+        "verifying",
+        "connected",
+        "failed",
+      ]),
+      /** Sign-in URL the CLI printed, once it has printed one. */
+      url: z.string().nullable(),
+      /** Device code to enter on the provider's site, when it uses one. */
+      userCode: z.string().nullable(),
+      message: z.string().nullable(),
+      snapshot: snapshotSchema.nullable(),
+    }),
+  },
+  /** Hands the browser's code back to a CLI that is waiting for it. */
+  submitLoginCode: {
+    input: z
+      .object({ loginId: z.string().min(1), code: z.string().min(1).max(4096) })
+      .strict(),
+    output: z.object({ ok: z.boolean(), message: z.string().nullable() }),
+  },
+  cancelLogin: {
+    input: z.object({ loginId: z.string().min(1) }).strict(),
+    output: z.object({ cancelled: z.boolean() }),
   },
 });
 
@@ -696,6 +756,50 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  interface ConnectRequest {
+    kind: ProviderKind;
+    label: string;
+    hostId: string | null;
+    credential: UsageCredential;
+  }
+
+  interface ConnectOutcome {
+    ok: boolean;
+    error: string | null;
+    accountId: string | null;
+    status: ProbeResult["status"] | null;
+  }
+
+  /**
+   * The one path that stores an account, shared by the UI, the CLI, and the
+   * sign-in flows. A credential is probed first: one that cannot report usage is
+   * a configuration mistake to surface now, not a broken row to store.
+   */
+  async function connectStoredAccount(
+    request: ConnectRequest,
+  ): Promise<ConnectOutcome> {
+    const account: StoredAccount = {
+      id: `acct_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      kind: request.kind,
+      label: request.label,
+      hostId: request.hostId,
+      credential: request.credential,
+      createdAt: Date.now(),
+    };
+    const probe = await probeAccount(account);
+    if (probe.status === "error") {
+      return { ok: false, error: probe.message, accountId: null, status: null };
+    }
+    await bb.storage.kv.set(`${ACCOUNT_KEY_PREFIX}${account.id}`, account);
+    bb.realtime.publish(REALTIME_CHANNEL, { reason: "connected" });
+    return {
+      ok: true,
+      error: null,
+      accountId: account.id,
+      status: probe.status,
+    };
+  }
+
   // -------------------------------------------------------------------------
   // Collecting a snapshot
   // -------------------------------------------------------------------------
@@ -938,6 +1042,249 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   // -------------------------------------------------------------------------
+  // Provider sign-in
+  // -------------------------------------------------------------------------
+
+  interface PendingLogin {
+    id: string;
+    kind: ProviderKind;
+    label: string;
+    hostId: string;
+    profileDirectory: string;
+    terminalId: string;
+    startedAt: number;
+    settled: boolean;
+  }
+
+  /**
+   * Sign-ins in flight. Deliberately in memory: a login is a short interactive
+   * exchange, and a reload closes its terminal rather than resuming a flow the
+   * user can no longer see.
+   */
+  const pendingLogins = new Map<string, PendingLogin>();
+
+  /** Terminals are host-explicit, so a login needs a real host id up front. */
+  async function resolveLoginHostId(hostId: string | null): Promise<string> {
+    if (hostId !== null) {
+      return hostId;
+    }
+    const primary = (await bb.sdk.system.config()).primaryHostId;
+    if (primary === null) {
+      throw new Error("No machine is connected to BB, so a sign-in cannot run.");
+    }
+    return primary;
+  }
+
+  async function closeLoginTerminal(login: PendingLogin): Promise<void> {
+    try {
+      // The login process is ours and has no unsaved state worth keeping.
+      await bb.sdk.terminals.close({
+        terminalId: login.terminalId,
+        mode: "force",
+      });
+    } catch (error) {
+      bb.log.warn(`could not close login terminal: ${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * A sign-in that connected nothing leaves nothing behind. Only ever the
+   * directory this plugin just created for that attempt.
+   */
+  async function discardLoginProfile(login: PendingLogin): Promise<void> {
+    try {
+      await bb.sdk.files.remove({
+        path: login.profileDirectory,
+        hostId: login.hostId,
+        recursive: true,
+      });
+    } catch (error) {
+      bb.log.warn(
+        `could not remove abandoned sign-in profile: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  async function readLoginOutput(login: PendingLogin): Promise<string> {
+    const output = await bb.sdk.terminals.output({
+      terminalId: login.terminalId,
+      tailBytes: 64_000,
+    });
+    return output.chunks
+      .map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8"))
+      .join("");
+  }
+
+  /**
+   * The credential a finished sign-in left behind. Anthropic's flow prints a
+   * long-lived token; the others write a credential file into the isolated
+   * profile. Cursor keeps one session per machine, so its file may never appear
+   * and the machine keychain entry is what the login actually produced.
+   */
+  async function loginCredential(
+    login: PendingLogin,
+    progress: LoginProgress,
+  ): Promise<UsageCredential | null> {
+    if (login.kind === "claude") {
+      return progress.token === null
+        ? null
+        : { type: "token", accessToken: progress.token, accountId: null };
+    }
+    const path = PROVIDER_LOGIN[login.kind].credentialPath(
+      login.profileDirectory,
+    );
+    if ((await readHostFile(path, login.hostId)) !== null) {
+      return { type: "profile-dir", path: login.profileDirectory };
+    }
+    if (
+      login.kind === "cursor" &&
+      (await isServerHost(login.hostId)) &&
+      (await readKeychainSecret(CURSOR_KEYCHAIN_SERVICE)) !== null
+    ) {
+      return { type: "keychain", service: CURSOR_KEYCHAIN_SERVICE };
+    }
+    return null;
+  }
+
+  async function beginProviderLogin(request: {
+    kind: ProviderKind;
+    label: string;
+    hostId: string | null;
+  }): Promise<{ loginId: string; profileDirectory: string; summary: string }> {
+    const support = PROVIDER_LOGIN[request.kind];
+    const hostId = await resolveLoginHostId(request.hostId);
+    const home = (await bb.sdk.hosts.directory({ hostId })).directory;
+    const separator = home.includes("\\") ? "\\" : "/";
+    const id = `login_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    // An isolated profile keeps this account's credentials out of the harness's
+    // own directory, so the machine's existing sign-in stays untouched.
+    const profileDirectory = `${home}${separator}${PROFILE_PARENT_DIRECTORY}${separator}${request.kind}-${id}`;
+    await bb.sdk.files.mkdir({ path: profileDirectory, hostId, recursive: true });
+
+    const terminal = await bb.sdk.terminals.create({
+      cols: LOGIN_TERMINAL_COLUMNS,
+      rows: 40,
+      scope: { kind: "host_path", hostId, cwd: home },
+      start: { mode: "command", command: support.command(profileDirectory) },
+      title: `Sign in to ${PROVIDER_LABELS[request.kind]}`,
+    });
+
+    pendingLogins.set(id, {
+      id,
+      kind: request.kind,
+      label: request.label,
+      hostId,
+      profileDirectory,
+      terminalId: terminal.id,
+      startedAt: Date.now(),
+      settled: false,
+    });
+    return { loginId: id, profileDirectory, summary: support.summary };
+  }
+
+  interface LoginStatusResult {
+    state: LoginState;
+    url: string | null;
+    userCode: string | null;
+    message: string | null;
+    snapshot: UsageSnapshot | null;
+  }
+
+  async function readLoginStatus(loginId: string): Promise<LoginStatusResult> {
+    const login = pendingLogins.get(loginId);
+    if (!login) {
+      return {
+        state: "failed",
+        url: null,
+        userCode: null,
+        message:
+          "This sign-in is no longer running. Start it again from the provider's section.",
+        snapshot: null,
+      };
+    }
+
+    const [output, session] = await Promise.all([
+      readLoginOutput(login),
+      bb.sdk.terminals.get({ terminalId: login.terminalId }),
+    ]);
+    const progress = parseLoginOutput(login.kind, output);
+    const credential = await loginCredential(login, progress);
+    const state = resolveLoginState({
+      kind: login.kind,
+      progress,
+      credentialReady: credential !== null,
+      exited: session.status === "exited",
+    });
+
+    if (state === "verifying" && credential !== null) {
+      login.settled = true;
+      pendingLogins.delete(loginId);
+      await closeLoginTerminal(login);
+      const outcome = await connectStoredAccount({
+        kind: login.kind,
+        label: login.label,
+        hostId: login.hostId,
+        credential,
+      });
+      if (!outcome.ok) {
+        // The credential exists but reports no usage, so nothing is tracked and
+        // the isolated profile has no reason to stay.
+        await discardLoginProfile(login);
+        return {
+          state: "failed",
+          url: progress.url,
+          userCode: progress.userCode,
+          message: `Signed in, but the account could not report usage: ${outcome.error}`,
+          snapshot: null,
+        };
+      }
+      return {
+        state: "connected",
+        url: null,
+        userCode: null,
+        message:
+          outcome.status === "ok"
+            ? null
+            : `Connected, and the provider currently reports "${outcome.status}".`,
+        snapshot: await refreshSnapshot(),
+      };
+    }
+
+    if (state === "failed") {
+      pendingLogins.delete(loginId);
+      await closeLoginTerminal(login);
+      await discardLoginProfile(login);
+      return {
+        state,
+        url: progress.url,
+        userCode: progress.userCode,
+        message:
+          progress.failureMessage ??
+          `The ${PROVIDER_LABELS[login.kind]} sign-in ended before an account was connected.`,
+        snapshot: null,
+      };
+    }
+
+    return {
+      state,
+      url: progress.url,
+      userCode: progress.userCode,
+      message: null,
+      snapshot: null,
+    };
+  }
+
+  bb.onDispose(async () => {
+    // A reload leaves no orphaned PTY, and no directory for a sign-in the user
+    // can no longer see.
+    for (const login of [...pendingLogins.values()]) {
+      pendingLogins.delete(login.id);
+      await closeLoginTerminal(login);
+      await discardLoginProfile(login);
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // RPC
   // -------------------------------------------------------------------------
 
@@ -951,25 +1298,40 @@ export default async function plugin(bb: BbPluginApi) {
     async discoverCandidates() {
       return { candidates: await discoverCandidates() };
     },
-    async connectAccount({ kind, label, hostId, credential }) {
-      const account: StoredAccount = {
-        id: `acct_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-        kind,
-        label,
-        hostId,
-        credential,
-        createdAt: Date.now(),
+    async connectAccount(request) {
+      const outcome = await connectStoredAccount(request);
+      return {
+        ok: outcome.ok,
+        error: outcome.error,
+        snapshot: outcome.ok ? await refreshSnapshot() : null,
       };
-      // Probe before storing: a credential that cannot report usage is a
-      // configuration mistake the user should see immediately.
-      const probe = await probeAccount(account);
-      if (probe.status === "error") {
-        return { ok: false, error: probe.message, snapshot: null };
+    },
+    async beginLogin(request) {
+      return beginProviderLogin(request);
+    },
+    async loginStatus({ loginId }) {
+      return readLoginStatus(loginId);
+    },
+    async submitLoginCode({ loginId, code }) {
+      const login = pendingLogins.get(loginId);
+      if (!login) {
+        return { ok: false, message: "This sign-in is no longer running." };
       }
-      await bb.storage.kv.set(`${ACCOUNT_KEY_PREFIX}${account.id}`, account);
-      const snapshot = await refreshSnapshot();
-      bb.realtime.publish(REALTIME_CHANNEL, { reason: "connected" });
-      return { ok: true, error: null, snapshot };
+      await bb.sdk.terminals.input({
+        terminalId: login.terminalId,
+        dataBase64: Buffer.from(`${code.trim()}\r`, "utf8").toString("base64"),
+      });
+      return { ok: true, message: null };
+    },
+    async cancelLogin({ loginId }) {
+      const login = pendingLogins.get(loginId);
+      if (!login) {
+        return { cancelled: false };
+      }
+      pendingLogins.delete(loginId);
+      await closeLoginTerminal(login);
+      await discardLoginProfile(login);
+      return { cancelled: true };
     },
     async disconnectAccount({ id }) {
       await bb.storage.kv.delete(`${ACCOUNT_KEY_PREFIX}${id}`);
@@ -1250,27 +1612,22 @@ export default async function plugin(bb: BbPluginApi) {
           credential.type === "profile-dir"
             ? await resolveInvokingHostId(argv, ctx)
             : null;
-        const account: StoredAccount = {
-          id: `acct_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+        const outcome = await connectStoredAccount({
           kind: kind.data,
           label,
           hostId,
           credential,
-          createdAt: Date.now(),
-        };
-        const probe = await probeAccount(account);
-        if (probe.status === "error") {
+        });
+        if (!outcome.ok) {
           return {
             exitCode: 1,
-            stderr: `Could not read usage for this account: ${probe.message}`,
+            stderr: `Could not read usage for this account: ${outcome.error}`,
           };
         }
-        await bb.storage.kv.set(`${ACCOUNT_KEY_PREFIX}${account.id}`, account);
         await refreshSnapshot();
-        bb.realtime.publish(REALTIME_CHANNEL, { reason: "connected" });
         return {
           exitCode: 0,
-          stdout: `Connected ${account.label} (${account.id}), status ${probe.status}.`,
+          stdout: `Connected ${label} (${outcome.accountId}), status ${outcome.status}.`,
         };
       }
 

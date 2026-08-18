@@ -1,14 +1,14 @@
 // bb-plugin-provider-usage — frontend entry.
 //
-// The sidebar footer action is host-rendered chrome (icon, tooltip, and `run`
-// only), so activating it opens this plugin's page in Tools, where the
-// settingsSection below paints the percentage bars for every tracked account.
-import { useCallback, useEffect, useState } from "react";
-import {
-  definePluginApp,
-  useRealtime,
-  useRpc,
-} from "@get-bb/plugin-sdk/app";
+// The plugin page is split per provider: a small display section, then one
+// section for Claude, Codex, and Cursor. Each provider section lists its own
+// accounts and owns an "Add new account" button that runs that provider's own
+// sign-in flow (see lib/login.ts for why the provider's CLI performs it).
+//
+// The sidebar footer strip is registered at the bottom as a content script,
+// because BB's footer slot is host-rendered chrome rather than a component.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type {
   rpcContract,
@@ -16,12 +16,11 @@ import type {
   UsageCredential,
   UsageSnapshot,
 } from "./server";
-import {
-  FOOTER_REFRESH_EVENT,
-  type FooterBarsMode,
-} from "./lib/footer-strip";
+import { FOOTER_REFRESH_EVENT, type FooterBarsMode } from "./lib/footer-strip";
+import { PROVIDER_LOGIN, type LoginState } from "./lib/login";
 import { mountSidebarFooterBars } from "./sidebar-footer-bars";
 import {
+  PROVIDER_KINDS,
   PROVIDER_LABELS,
   barPercent,
   formatBarValue,
@@ -55,12 +54,7 @@ import {
 
 type CredentialType = UsageCredential["type"];
 
-interface ConnectAccountInput {
-  kind: ProviderKind;
-  label: string;
-  hostId: string | null;
-  credential: UsageCredential;
-}
+const LOGIN_POLL_INTERVAL_MS = 1_500;
 
 const CREDENTIAL_FIELDS: Record<
   CredentialType,
@@ -80,6 +74,27 @@ const CREDENTIAL_FIELDS: Record<
     label: "OAuth access token",
     placeholder: "sk-ant-oat01-…",
     hint: "Used as-is and never refreshed, so the account reports as expired once the token ages out.",
+  },
+};
+
+const PROVIDER_SECTIONS: Record<
+  ProviderKind,
+  { title: string; description: string }
+> = {
+  claude: {
+    title: "Claude",
+    description:
+      "Claude Code's account on each machine, plus any extra Anthropic account you sign into here.",
+  },
+  codex: {
+    title: "Codex",
+    description:
+      "Codex CLI's ChatGPT account on each machine, plus any extra OpenAI account you sign into here.",
+  },
+  cursor: {
+    title: "Cursor",
+    description:
+      "Cursor's session on each machine. Cursor keeps one session per machine, so a new sign-in replaces it.",
   },
 };
 
@@ -199,19 +214,289 @@ function AccountRow({
   );
 }
 
-function ConnectDialog({
-  open,
-  onOpenChange,
+/**
+ * One snapshot reader per mounted section. The sections stay in step through
+ * BB's realtime signal rather than by lifting state into a shared store the
+ * host would have to own.
+ */
+function useSnapshot(): {
+  snapshot: UsageSnapshot | null;
+  reload: (refresh: boolean) => Promise<void>;
+  apply: (next: UsageSnapshot) => void;
+  reportError: (error: unknown) => void;
+} {
+  const rpc = useRpc<typeof rpcContract>();
+  const [snapshot, setSnapshot] = useState<UsageSnapshot | null>(null);
+
+  // Also nudges the sidebar footer strip, which is a content script with no
+  // access to plugin hooks.
+  const apply = useCallback((next: UsageSnapshot) => {
+    setSnapshot(next);
+    window.dispatchEvent(new Event(FOOTER_REFRESH_EVENT));
+  }, []);
+
+  const reload = useCallback(
+    async (refresh: boolean) => {
+      apply(await rpc.call("snapshot", refresh ? { refresh: true } : {}));
+    },
+    [apply, rpc],
+  );
+
+  const reportError = useCallback((error: unknown) => {
+    toast.error(error instanceof Error ? error.message : String(error));
+  }, []);
+
+  useEffect(() => {
+    void reload(false).catch(reportError);
+  }, [reload, reportError]);
+
+  useRealtime("usage", () => {
+    void reload(false).catch(reportError);
+  });
+
+  return { snapshot, reload, apply, reportError };
+}
+
+function CopyableUrl({ url }: { url: string }) {
+  return (
+    <div className="flex items-center gap-2">
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        className="min-w-0 flex-1 truncate text-xs text-foreground underline underline-offset-2"
+      >
+        {url}
+      </a>
+      <Button
+        size="sm"
+        variant="outline"
+        onClick={() => {
+          void navigator.clipboard
+            .writeText(url)
+            .then(() => toast.success("Sign-in link copied."))
+            .catch(() => toast.error("Could not copy the link."));
+        }}
+      >
+        Copy
+      </Button>
+    </div>
+  );
+}
+
+/** The provider's own sign-in flow, driven by its CLI and reported back here. */
+function ProviderSignIn({
+  kind,
+  label,
   onConnected,
 }: {
-  open: boolean;
-  onOpenChange: (next: boolean) => void;
+  kind: ProviderKind;
+  label: string;
+  onConnected: (snapshot: UsageSnapshot) => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [loginId, setLoginId] = useState<string | null>(null);
+  const [state, setState] = useState<LoginState>("starting");
+  const [url, setUrl] = useState<string | null>(null);
+  const [userCode, setUserCode] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [profileDirectory, setProfileDirectory] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [isStarting, setIsStarting] = useState(false);
+  const activeLogin = useRef<string | null>(null);
+  const settled = useRef(false);
+  // The rpc handle is not referentially stable across renders, and cancelling
+  // is an unmount concern only: reading it through a ref keeps a re-render from
+  // tearing down the sign-in that just started.
+  const rpcRef = useRef(rpc);
+  rpcRef.current = rpc;
+
+  // Closing the dialog mid-flow must not leave a login process running.
+  useEffect(
+    () => () => {
+      const pending = activeLogin.current;
+      if (pending !== null) {
+        void rpcRef.current.call("cancelLogin", { loginId: pending }).catch(() => {
+          // The plugin may already have settled or dropped it.
+        });
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (loginId === null) {
+      return;
+    }
+    let stopped = false;
+    const poll = async () => {
+      const status = await rpcRef.current.call("loginStatus", { loginId });
+      if (stopped) {
+        return;
+      }
+      setState(status.state);
+      setUrl(status.url);
+      setUserCode(status.userCode);
+      setMessage(status.message);
+      if (status.state === "connected" || status.state === "failed") {
+        settled.current = true;
+        activeLogin.current = null;
+      }
+      if (status.state === "connected" && status.snapshot !== null) {
+        onConnected(status.snapshot);
+      }
+    };
+    void poll().catch(() => undefined);
+    const timer = window.setInterval(() => {
+      if (settled.current) {
+        return;
+      }
+      void poll().catch(() => undefined);
+    }, LOGIN_POLL_INTERVAL_MS);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [loginId, onConnected]);
+
+  const start = useCallback(() => {
+    setIsStarting(true);
+    setState("starting");
+    setUrl(null);
+    setUserCode(null);
+    setMessage(null);
+    settled.current = false;
+    void rpcRef.current
+      .call("beginLogin", { kind, label, hostId: null })
+      .then((begun) => {
+        activeLogin.current = begun.loginId;
+        setLoginId(begun.loginId);
+        setProfileDirectory(begun.profileDirectory);
+      })
+      .catch((error: unknown) => {
+        setState("failed");
+        setMessage(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => setIsStarting(false));
+  }, [kind, label]);
+
+  if (loginId === null) {
+    return (
+      <div className="space-y-2">
+        <p className="text-xs text-muted-foreground">
+          {PROVIDER_LOGIN[kind].summary}
+        </p>
+        <Button size="sm" disabled={isStarting} onClick={start}>
+          {isStarting ? "Starting…" : `Sign in with ${PROVIDER_LABELS[kind]}`}
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2">
+      {state === "starting" ? (
+        <p className="text-xs text-muted-foreground">
+          Starting {PROVIDER_LABELS[kind]}'s sign-in…
+        </p>
+      ) : null}
+
+      {url !== null && (state === "awaiting-approval" || state === "awaiting-code") ? (
+        <div className="space-y-2">
+          <p className="text-xs text-muted-foreground">
+            Open this link and approve the sign-in:
+          </p>
+          <CopyableUrl url={url} />
+          {userCode !== null ? (
+            <p className="text-xs text-muted-foreground">
+              Enter this one-time code:{" "}
+              <span className="font-medium tracking-widest text-foreground">
+                {userCode}
+              </span>
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {state === "awaiting-code" ? (
+        <div className="flex items-center gap-2">
+          <Input
+            value={code}
+            onChange={(event) => setCode(event.target.value)}
+            placeholder="Paste the code from the browser"
+            aria-label="Sign-in code"
+          />
+          <Button
+            size="sm"
+            disabled={code.trim().length === 0}
+            onClick={() => {
+              void rpc
+                .call("submitLoginCode", { loginId, code })
+                .then((result) => {
+                  if (!result.ok) {
+                    toast.error(result.message ?? "Could not send the code.");
+                    return;
+                  }
+                  setCode("");
+                  setState("verifying");
+                })
+                .catch((error: unknown) => {
+                  toast.error(
+                    error instanceof Error ? error.message : String(error),
+                  );
+                });
+            }}
+          >
+            Submit
+          </Button>
+        </div>
+      ) : null}
+
+      {state === "awaiting-approval" && url === null ? (
+        <p className="text-xs text-muted-foreground">
+          Waiting for {PROVIDER_LABELS[kind]} to print its sign-in link…
+        </p>
+      ) : null}
+
+      {state === "verifying" ? (
+        <p className="text-xs text-muted-foreground">
+          Checking that the new account can report usage…
+        </p>
+      ) : null}
+
+      {state === "failed" ? (
+        <div className="space-y-2">
+          <p className="text-xs text-destructive">
+            {message ?? "The sign-in did not complete."}
+          </p>
+          <Button size="sm" variant="outline" onClick={start}>
+            Try again
+          </Button>
+        </div>
+      ) : null}
+
+      {profileDirectory !== null && state !== "failed" ? (
+        <p className="text-[11px] text-muted-foreground">
+          Credentials stay in {profileDirectory}, separate from this machine's
+          own {PROVIDER_LABELS[kind]} sign-in.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** The manual paths: a detected profile, or a credential typed by hand. */
+function ManualConnect({
+  kind,
+  label,
+  onConnected,
+}: {
+  kind: ProviderKind;
+  label: string;
   onConnected: (snapshot: UsageSnapshot) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [candidates, setCandidates] = useState<UsageCandidate[] | null>(null);
-  const [kind, setKind] = useState<ProviderKind>("claude");
-  const [label, setLabel] = useState("");
   const [credentialType, setCredentialType] =
     useState<CredentialType>("profile-dir");
   const [credentialValue, setCredentialValue] = useState("");
@@ -219,29 +504,31 @@ function ConnectDialog({
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
-    setCandidates(null);
     void rpc
       .call("discoverCandidates")
-      .then((result) => setCandidates(result.candidates))
+      .then((result) =>
+        setCandidates(
+          result.candidates.filter((candidate) => candidate.kind === kind),
+        ),
+      )
       .catch(() => setCandidates([]));
-  }, [open, rpc]);
+  }, [kind, rpc]);
 
   const connect = useCallback(
-    async (input: ConnectAccountInput) => {
+    async (input: {
+      label: string;
+      hostId: string | null;
+      credential: UsageCredential;
+    }) => {
       setBusy(true);
       try {
-        const result = await rpc.call("connectAccount", input);
+        const result = await rpc.call("connectAccount", { kind, ...input });
         if (!result.ok || result.snapshot === null) {
           toast.error(result.error ?? "Could not read usage for that account.");
           return;
         }
         onConnected(result.snapshot);
         toast.success("Account connected.");
-        onOpenChange(false);
-        setLabel("");
         setCredentialValue("");
         setAccountId("");
       } catch (error) {
@@ -250,162 +537,197 @@ function ConnectDialog({
         setBusy(false);
       }
     },
-    [onConnected, onOpenChange, rpc],
+    [kind, onConnected, rpc],
   );
 
   const field = CREDENTIAL_FIELDS[credentialType];
 
   return (
+    <div className="space-y-3">
+      <section className="space-y-2">
+        <h4 className="text-xs font-medium text-muted-foreground">
+          Detected on your machines
+        </h4>
+        {candidates === null ? (
+          <p className="text-xs text-muted-foreground">Scanning…</p>
+        ) : candidates.length === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            No other {PROVIDER_LABELS[kind]} profile found.
+          </p>
+        ) : (
+          <ul className="space-y-1.5">
+            {candidates.map((candidate) => (
+              <li
+                key={`${candidate.kind}:${candidate.detail}`}
+                className="flex items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5"
+              >
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-medium">
+                    {candidate.label}
+                  </p>
+                  <p className="truncate text-[11px] text-muted-foreground">
+                    {candidate.detail}
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || candidate.alreadyTracked}
+                  onClick={() => {
+                    void connect({
+                      label: candidate.label,
+                      hostId: candidate.hostId,
+                      credential: candidate.credential,
+                    });
+                  }}
+                >
+                  {candidate.alreadyTracked ? "Tracked" : "Connect"}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="space-y-2 border-t border-border pt-3">
+        <h4 className="text-xs font-medium text-muted-foreground">
+          Use an existing credential
+        </h4>
+        <Select
+          value={credentialType}
+          onValueChange={(next) => {
+            setCredentialType(next as CredentialType);
+            setCredentialValue("");
+          }}
+        >
+          <SelectTrigger aria-label="Credential source">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="profile-dir">Profile directory</SelectItem>
+            <SelectItem value="keychain">macOS keychain</SelectItem>
+            <SelectItem value="token">Access token</SelectItem>
+          </SelectContent>
+        </Select>
+        <Input
+          value={credentialValue}
+          onChange={(event) => setCredentialValue(event.target.value)}
+          placeholder={field.placeholder}
+          aria-label={field.label}
+          type={credentialType === "token" ? "password" : "text"}
+        />
+        {credentialType === "token" && kind === "codex" ? (
+          <Input
+            value={accountId}
+            onChange={(event) => setAccountId(event.target.value)}
+            placeholder="ChatGPT account id (optional)"
+            aria-label="ChatGPT account id"
+          />
+        ) : null}
+        <p className="text-[11px] text-muted-foreground">{field.hint}</p>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy || credentialValue.trim().length === 0}
+          onClick={() => {
+            const trimmed = credentialValue.trim();
+            const credential: UsageCredential =
+              credentialType === "profile-dir"
+                ? { type: "profile-dir", path: trimmed }
+                : credentialType === "keychain"
+                  ? { type: "keychain", service: trimmed }
+                  : {
+                      type: "token",
+                      accessToken: trimmed,
+                      accountId: accountId.trim() || null,
+                    };
+            void connect({ label, hostId: null, credential });
+          }}
+        >
+          Connect credential
+        </Button>
+      </section>
+    </div>
+  );
+}
+
+function AddAccountDialog({
+  kind,
+  open,
+  onOpenChange,
+  suggestedLabel,
+  onConnected,
+}: {
+  kind: ProviderKind;
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+  suggestedLabel: string;
+  onConnected: (snapshot: UsageSnapshot) => void;
+}) {
+  const [label, setLabel] = useState(suggestedLabel);
+  const [showManual, setShowManual] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setLabel(suggestedLabel);
+      setShowManual(false);
+    }
+  }, [open, suggestedLabel]);
+
+  const connected = useCallback(
+    (snapshot: UsageSnapshot) => {
+      onConnected(snapshot);
+      onOpenChange(false);
+    },
+    [onConnected, onOpenChange],
+  );
+
+  return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>Connect a provider account</DialogTitle>
+          <DialogTitle>Add a {PROVIDER_LABELS[kind]} account</DialogTitle>
           <DialogDescription>
-            Track another subscription beside the accounts your harnesses are
-            already signed into.
+            Track another {PROVIDER_LABELS[kind]} subscription beside the one
+            this machine's harness is signed into.
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4">
-          <section className="space-y-2">
-            <h3 className="text-xs font-medium text-muted-foreground">
-              Detected on your machines
-            </h3>
-            {candidates === null ? (
-              <p className="text-xs text-muted-foreground">Scanning…</p>
-            ) : candidates.length === 0 ? (
-              <p className="text-xs text-muted-foreground">
-                No extra provider profiles found.
-              </p>
-            ) : (
-              <ul className="space-y-1.5">
-                {candidates.map((candidate) => (
-                  <li
-                    key={`${candidate.kind}:${candidate.detail}`}
-                    className="flex items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-medium">
-                        {candidate.label}
-                      </p>
-                      <p className="truncate text-[11px] text-muted-foreground">
-                        {candidate.detail}
-                      </p>
-                    </div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busy || candidate.alreadyTracked}
-                      onClick={() => {
-                        void connect({
-                          kind: candidate.kind,
-                          label: candidate.label,
-                          hostId: candidate.hostId,
-                          credential: candidate.credential,
-                        });
-                      }}
-                    >
-                      {candidate.alreadyTracked ? "Tracked" : "Connect"}
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-
-          <section className="space-y-2 border-t border-border pt-4">
-            <h3 className="text-xs font-medium text-muted-foreground">
-              Add manually
-            </h3>
-            <div className="grid grid-cols-2 gap-2">
-              <Select
-                value={kind}
-                onValueChange={(next) => setKind(next as ProviderKind)}
-              >
-                <SelectTrigger aria-label="Provider">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {(Object.keys(PROVIDER_LABELS) as ProviderKind[]).map(
-                    (option) => (
-                      <SelectItem key={option} value={option}>
-                        {PROVIDER_LABELS[option]}
-                      </SelectItem>
-                    ),
-                  )}
-                </SelectContent>
-              </Select>
-              <Select
-                value={credentialType}
-                onValueChange={(next) => {
-                  setCredentialType(next as CredentialType);
-                  setCredentialValue("");
-                }}
-              >
-                <SelectTrigger aria-label="Credential source">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="profile-dir">Profile directory</SelectItem>
-                  <SelectItem value="keychain">macOS keychain</SelectItem>
-                  <SelectItem value="token">Access token</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <Input
-              value={label}
-              onChange={(event) => setLabel(event.target.value)}
-              placeholder="Label, e.g. Claude (work)"
-              aria-label="Label"
-            />
-            <Input
-              value={credentialValue}
-              onChange={(event) => setCredentialValue(event.target.value)}
-              placeholder={field.placeholder}
-              aria-label={field.label}
-              type={credentialType === "token" ? "password" : "text"}
-            />
-            {credentialType === "token" && kind === "codex" ? (
-              <Input
-                value={accountId}
-                onChange={(event) => setAccountId(event.target.value)}
-                placeholder="ChatGPT account id (optional)"
-                aria-label="ChatGPT account id"
+          <Input
+            value={label}
+            onChange={(event) => setLabel(event.target.value)}
+            placeholder={suggestedLabel}
+            aria-label="Account label"
+          />
+          <ProviderSignIn
+            kind={kind}
+            label={label.trim() || suggestedLabel}
+            onConnected={connected}
+          />
+          {showManual ? (
+            <div className="border-t border-border pt-3">
+              <ManualConnect
+                kind={kind}
+                label={label.trim() || suggestedLabel}
+                onConnected={connected}
               />
-            ) : null}
-            <p className="text-[11px] text-muted-foreground">{field.hint}</p>
-          </section>
+            </div>
+          ) : (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="px-0 text-xs text-muted-foreground"
+              onClick={() => setShowManual(true)}
+            >
+              Or connect an existing credential instead
+            </Button>
+          )}
         </div>
 
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button
-            disabled={
-              busy || label.trim().length === 0 || credentialValue.trim().length === 0
-            }
-            onClick={() => {
-              const trimmed = credentialValue.trim();
-              const credential =
-                credentialType === "profile-dir"
-                  ? { type: "profile-dir" as const, path: trimmed }
-                  : credentialType === "keychain"
-                    ? { type: "keychain" as const, service: trimmed }
-                    : {
-                        type: "token" as const,
-                        accessToken: trimmed,
-                        accountId: accountId.trim() || null,
-                      };
-              void connect({
-                kind,
-                label: label.trim(),
-                hostId: null,
-                credential,
-              });
-            }}
-          >
-            Connect
+            Close
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -413,119 +735,38 @@ function ConnectDialog({
   );
 }
 
-function UsageSection() {
+function ProviderSection({ kind }: { kind: ProviderKind }) {
   const rpc = useRpc<typeof rpcContract>();
-  const [snapshot, setSnapshot] = useState<UsageSnapshot | null>(null);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [isConnecting, setIsConnecting] = useState(false);
+  const { snapshot, apply, reportError } = useSnapshot();
+  const [isAdding, setIsAdding] = useState(false);
 
-  /**
-   * Also nudges the sidebar footer strip: it is a content script with no
-   * access to plugin hooks, so this in-page event is how it learns that the
-   * user just changed something here.
-   */
-  const applySnapshot = useCallback((next: UsageSnapshot) => {
-    setSnapshot(next);
-    window.dispatchEvent(new Event(FOOTER_REFRESH_EVENT));
-  }, []);
-
-  const load = useCallback(
-    async (refresh: boolean) => {
-      applySnapshot(await rpc.call("snapshot", refresh ? { refresh: true } : {}));
-    },
-    [applySnapshot, rpc],
+  const accounts = useMemo(
+    () =>
+      (snapshot?.accounts ?? []).filter(
+        (account) =>
+          account.kind === kind &&
+          (account.status === "ok" || (snapshot?.showDisconnected ?? false)),
+      ),
+    [kind, snapshot],
   );
-
-  const reportError = useCallback((error: unknown) => {
-    toast.error(error instanceof Error ? error.message : String(error));
-  }, []);
-
-  useEffect(() => {
-    void load(false);
-  }, [load]);
-
-  useRealtime("usage", () => {
-    void load(false);
-  });
 
   const mode: DisplayMode = snapshot?.displayMode ?? "used";
-  const footerBars: FooterBarsMode = snapshot?.footerBars ?? "account";
-  const visible = (snapshot?.accounts ?? []).filter(
-    (account) => account.status === "ok" || (snapshot?.showDisconnected ?? false),
-  );
+  const addedCount = (snapshot?.connectedAccounts ?? []).filter(
+    (account) => account.kind === kind,
+  ).length;
+  const suggestedLabel = `${PROVIDER_LABELS[kind]} account ${addedCount + 2}`;
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs text-muted-foreground">
-          {snapshot ? summarize(snapshot.accounts, mode) : "Loading usage…"}
-        </p>
-        <div className="flex items-center gap-2">
-          <Select
-            value={footerBars}
-            onValueChange={(next) => {
-              void rpc
-                .call("updateDisplay", { footerBars: next as FooterBarsMode })
-                .then((result) => applySnapshot(result.snapshot))
-                .catch(reportError);
-            }}
-          >
-            <SelectTrigger
-              className="h-8 w-[10.5rem]"
-              aria-label="Footer bars mode"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="account">Footer: per account</SelectItem>
-              <SelectItem value="window">Footer: per window</SelectItem>
-              <SelectItem value="off">Footer: off</SelectItem>
-            </SelectContent>
-          </Select>
-          <Select
-            value={mode}
-            onValueChange={(next) => {
-              void rpc
-                .call("updateDisplay", { displayMode: next as DisplayMode })
-                .then((result) => applySnapshot(result.snapshot))
-                .catch(reportError);
-            }}
-          >
-            <SelectTrigger
-              className="h-8 w-[9.5rem]"
-              aria-label="Bar display mode"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="used">Show % used</SelectItem>
-              <SelectItem value="remaining">Show % remaining</SelectItem>
-            </SelectContent>
-          </Select>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={isRefreshing}
-            onClick={() => {
-              setIsRefreshing(true);
-              void load(true)
-                .catch(reportError)
-                .finally(() => setIsRefreshing(false));
-            }}
-          >
-            {isRefreshing ? "Refreshing…" : "Refresh"}
-          </Button>
-        </div>
-      </div>
-
-      {visible.length === 0 ? (
+      {accounts.length === 0 ? (
         <p className="rounded-lg border border-border p-3 text-xs text-muted-foreground">
-          No provider account is reporting usage. Sign in with Codex CLI, Claude
-          Code, or Cursor on a connected machine, or connect an account below.
+          {snapshot === null
+            ? "Loading usage…"
+            : `No ${PROVIDER_LABELS[kind]} account is reporting usage. Sign in below, or on a connected machine with its CLI.`}
         </p>
       ) : (
         <div className="space-y-2">
-          {visible.map((account) => (
+          {accounts.map((account) => (
             <AccountRow
               key={account.key}
               account={account}
@@ -533,10 +774,11 @@ function UsageSection() {
               onDisconnect={
                 account.source === "custom"
                   ? () => {
-                      const id = account.key.slice("custom:".length);
                       void rpc
-                        .call("disconnectAccount", { id })
-                        .then((result) => applySnapshot(result.snapshot))
+                        .call("disconnectAccount", {
+                          id: account.key.slice("custom:".length),
+                        })
+                        .then((result) => apply(result.snapshot))
                         .catch(reportError);
                     }
                   : null
@@ -546,31 +788,105 @@ function UsageSection() {
         </div>
       )}
 
-      <Button
-        size="sm"
-        variant="outline"
-        onClick={() => setIsConnecting(true)}
-      >
-        Connect another account
+      <Button size="sm" variant="outline" onClick={() => setIsAdding(true)}>
+        Add new account
       </Button>
 
-      <ConnectDialog
-        open={isConnecting}
-        onOpenChange={setIsConnecting}
-        onConnected={applySnapshot}
+      <AddAccountDialog
+        kind={kind}
+        open={isAdding}
+        onOpenChange={setIsAdding}
+        suggestedLabel={suggestedLabel}
+        onConnected={apply}
       />
+    </div>
+  );
+}
+
+function DisplaySection() {
+  const { snapshot, reload, apply, reportError } = useSnapshot();
+  const rpc = useRpc<typeof rpcContract>();
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const mode: DisplayMode = snapshot?.displayMode ?? "used";
+  const footerBars: FooterBarsMode = snapshot?.footerBars ?? "account";
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <p className="text-xs text-muted-foreground">
+        {snapshot ? summarize(snapshot.accounts, mode) : "Loading usage…"}
+      </p>
+      <div className="flex items-center gap-2">
+        <Select
+          value={footerBars}
+          onValueChange={(next) => {
+            void rpc
+              .call("updateDisplay", { footerBars: next as FooterBarsMode })
+              .then((result) => apply(result.snapshot))
+              .catch(reportError);
+          }}
+        >
+          <SelectTrigger className="h-8 w-[10.5rem]" aria-label="Footer bars mode">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="account">Footer: per account</SelectItem>
+            <SelectItem value="window">Footer: per window</SelectItem>
+            <SelectItem value="off">Footer: off</SelectItem>
+          </SelectContent>
+        </Select>
+        <Select
+          value={mode}
+          onValueChange={(next) => {
+            void rpc
+              .call("updateDisplay", { displayMode: next as DisplayMode })
+              .then((result) => apply(result.snapshot))
+              .catch(reportError);
+          }}
+        >
+          <SelectTrigger className="h-8 w-[9.5rem]" aria-label="Bar display mode">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="used">Show % used</SelectItem>
+            <SelectItem value="remaining">Show % remaining</SelectItem>
+          </SelectContent>
+        </Select>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={isRefreshing}
+          onClick={() => {
+            setIsRefreshing(true);
+            void reload(true)
+              .catch(reportError)
+              .finally(() => setIsRefreshing(false));
+          }}
+        >
+          {isRefreshing ? "Refreshing…" : "Refresh"}
+        </Button>
+      </div>
     </div>
   );
 }
 
 export default definePluginApp((app) => {
   app.slots.settingsSection({
-    id: "usage",
+    id: "display",
     title: "Provider usage",
     description:
-      "Subscription windows for every AI provider account BB can see, including the ones you connect here.",
-    component: UsageSection,
+      "How usage reads across this page and the sidebar footer, for every provider below.",
+    component: DisplaySection,
   });
+
+  for (const kind of PROVIDER_KINDS) {
+    app.slots.settingsSection({
+      id: kind,
+      title: PROVIDER_SECTIONS[kind].title,
+      description: PROVIDER_SECTIONS[kind].description,
+      component: () => <ProviderSection kind={kind} />,
+    });
+  }
 
   app.slots.sidebarFooterAction({
     id: "usage",
