@@ -7,6 +7,8 @@ import {
   formatBarValue,
   formatPercent,
   formatResetHint,
+  SESSION_WINDOW_LABEL,
+  sessionWindow,
   severityOf,
   type AccountUsage,
   type DisplayMode,
@@ -60,7 +62,7 @@ export interface FooterBarStrip {
 export const MAX_FOOTER_ROWS = 6;
 
 const WINDOW_LABEL_ABBREVIATIONS: Record<string, string> = {
-  "Current session": "Session",
+  [SESSION_WINDOW_LABEL]: "Session",
   "Weekly limit": "Week",
   "Plan usage": "Plan",
   "On-demand spend": "Spend",
@@ -83,18 +85,17 @@ export function footerBarStrip(args: {
 
   const rows: FooterBarRow[] = [];
   for (const account of args.accounts) {
-    if (account.status !== "ok" || account.windows.length === 0) {
+    // A null session window means the account reported no windows at all.
+    const session = sessionWindow(account);
+    if (account.status !== "ok" || session === null) {
       continue;
     }
     const windows =
       args.mode === "window"
         ? account.windows
-        : // One bar per account: the window closest to running out.
-          [
-            account.windows.reduce((worst, candidate) =>
-              candidate.usedPercent > worst.usedPercent ? candidate : worst,
-            ),
-          ];
+        : // One bar per account, and always the same window behind it: a row
+          // labelled only with the account name has to mean one thing.
+          [session];
     for (const usageWindow of windows) {
       const reset = formatResetHint(usageWindow.resetsAt, args.nowMs);
       rows.push({

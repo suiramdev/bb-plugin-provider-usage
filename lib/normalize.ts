@@ -4,7 +4,12 @@
 // own host daemon applies to the harness-detected accounts, so a connected
 // extra account reads identically to a default one.
 import { z } from "zod";
-import { clampPercent, type UsageStatus, type UsageWindow } from "./usage";
+import {
+  SESSION_WINDOW_LABEL,
+  clampPercent,
+  type UsageStatus,
+  type UsageWindow,
+} from "./usage";
 
 export interface ProbeResult {
   status: UsageStatus;
@@ -154,7 +159,7 @@ export function normalizeCodexUsage(
   const windows: UsageWindow[] = [];
   const rateLimit = parsed.data.rate_limit;
   for (const [window, fallbackLabel] of [
-    [rateLimit?.primary_window, "Current session"],
+    [rateLimit?.primary_window, SESSION_WINDOW_LABEL],
     [rateLimit?.secondary_window, "Weekly limit"],
   ] as const) {
     if (!window) {
@@ -189,7 +194,7 @@ export function normalizeClaudeUsage(
   }
   const windows: UsageWindow[] = [];
   for (const [window, label] of [
-    [parsed.data.five_hour, "Current session"],
+    [parsed.data.five_hour, SESSION_WINDOW_LABEL],
     [parsed.data.seven_day, "Weekly limit"],
   ] as const) {
     if (!window || window.utilization == null) {

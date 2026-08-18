@@ -42,7 +42,7 @@ describe("footer strip", () => {
     ]),
   ];
 
-  test("one bar per account picks the window closest to running out", () => {
+  test("one bar per account stands on the session window", () => {
     const { rows, hiddenCount } = footerBarStrip({
       accounts,
       mode: "account",
@@ -50,11 +50,32 @@ describe("footer strip", () => {
       nowMs: NOW,
     });
     expect(hiddenCount).toBe(0);
+    // Not the busiest window: Claude's weekly sits at 42% and the session at
+    // 7%, and a row labelled only "Claude" has to mean the same thing on every
+    // account. Cursor reports no session window, so its only window stands in.
     expect(
       rows.map((row) => [row.label, row.windowLabel, row.valueText]),
     ).toEqual([
-      ["Claude", "Week", "42%"],
+      ["Claude", "Session", "7%"],
       ["Cursor", "Plan", "1%"],
+    ]);
+  });
+
+  test("an account whose provider reports no session window falls back", () => {
+    const { rows } = footerBarStrip({
+      accounts: [
+        account("default:h:codex", "Codex", [
+          // A Codex plan whose primary window spans a full week reports the
+          // weekly limit and nothing shorter.
+          { label: "Weekly limit", usedPercent: 30, resetsAt: null },
+        ]),
+      ],
+      mode: "account",
+      displayMode: "used",
+      nowMs: NOW,
+    });
+    expect(rows.map((row) => [row.windowLabel, row.valueText])).toEqual([
+      ["Week", "30%"],
     ]);
   });
 

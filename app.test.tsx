@@ -122,14 +122,17 @@ test("the strip draws one bar per account above the host action row", async () =
 
   const footer = document.querySelector('[data-sidebar="footer"]');
   expect(footer?.firstElementChild).toBe(footerStrip());
-  // Only the reporting account, and only its busiest window.
-  expect(barWidths()).toEqual(["94%"]);
+  // Only the reporting account, and only its session window — the weekly limit
+  // sits at 94% but is not what a row labelled "Claude" stands for.
+  expect(barWidths()).toEqual(["7%"]);
   const button = footerStrip()?.querySelector("button");
-  expect(button?.getAttribute("aria-label")).toBe(
-    "Claude — Weekly limit: 94% used",
+  // Contains, not equals: the session window reports a reset time, so the label
+  // carries a hint that moves with the clock. footer-strip.test.ts pins that.
+  expect(button?.getAttribute("aria-label")).toContain(
+    "Claude — Current session: 7% used",
   );
   // One row per account, so the row names the account.
-  expect(footerStrip()?.textContent).toBe("Claude94%");
+  expect(footerStrip()?.textContent).toBe("Claude7%");
 });
 
 test("a bar click opens the plugin page through the host's own footer action", async () => {
@@ -188,12 +191,11 @@ test("footerBars off hides the strip without leaving bars behind", async () => {
 
 test("an in-page refresh event repaints from the plugin's own surfaces", async () => {
   await mountFooterBars();
-  expect(barWidths()).toEqual(["94%"]);
+  expect(barWidths()).toEqual(["7%"]);
 
-  snapshot.accounts[0]!.windows[1]!.usedPercent = 12;
+  snapshot.accounts[0]!.windows[0]!.usedPercent = 55;
   window.dispatchEvent(new Event(FOOTER_REFRESH_EVENT));
-  // 12% is now below the session window, so the per-account row switches to it.
-  await vi.waitFor(() => expect(barWidths()).toEqual(["12%"]));
+  await vi.waitFor(() => expect(barWidths()).toEqual(["55%"]));
 });
 
 test("the strip returns when the host remounts the footer", async () => {
@@ -202,7 +204,7 @@ test("the strip returns when the host remounts the footer", async () => {
   document.body.innerHTML = `<div data-sidebar="footer"></div>`;
   expect(footerStrip()).toBeNull();
   await vi.waitFor(() => expect(footerStrip()).not.toBeNull());
-  expect(barWidths()).toEqual(["94%"]);
+  expect(barWidths()).toEqual(["7%"]);
 });
 
 test("disposal removes every node it added", async () => {

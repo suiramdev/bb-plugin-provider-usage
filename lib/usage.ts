@@ -40,6 +40,13 @@ export interface UsageWindow {
 }
 
 /**
+ * The window every provider reports for its short rolling budget. BB's own
+ * probe and this plugin's normalizers both emit this exact label, so it is a
+ * shared name rather than a per-provider guess.
+ */
+export const SESSION_WINDOW_LABEL = "Current session";
+
+/**
  * One account's usage. `default` accounts are the ones the provider's own
  * harness (Codex CLI, Claude Code, Cursor) is signed into on a BB machine;
  * `custom` accounts are the extra ones the user connected in this plugin.
@@ -136,6 +143,23 @@ export function formatResetHint(
   return remainderHours === 0
     ? `Resets in ${days}d`
     : `Resets in ${days}d ${remainderHours}h`;
+}
+
+/**
+ * The window that speaks for an account in a single bar: its session window, or
+ * its first when the provider reports none — Cursor has only a billing-cycle
+ * total, and that is the truest "right now" it offers.
+ *
+ * Deliberately not "whichever window is closest to running out". That made one
+ * unlabelled bar mean a different window per account, so a footer row could
+ * report a weekly limit while reading as the account's live usage.
+ */
+export function sessionWindow(account: AccountUsage): UsageWindow | null {
+  return (
+    account.windows.find((window) => window.label === SESSION_WINDOW_LABEL) ??
+    account.windows[0] ??
+    null
+  );
 }
 
 /**

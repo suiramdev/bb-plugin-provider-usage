@@ -42,14 +42,20 @@ builds the frontend, so `npm` must be on `PATH`.
 In the **app sidebar footer**, above the Settings / usage / bug-report row:
 
 ```
-Claude  ▬▬▬▬▬▬▬▬░░░░░░░░░░░░  42%
+Claude  ▬░░░░░░░░░░░░░░░░░░░   4%
 Cursor  ▬░░░░░░░░░░░░░░░░░░░   1%
 
   ⚙  📱  📊  🐞
 ```
 
-Each bar's tooltip carries the whole reading — `Claude — Weekly limit: 42% used ·
-Resets in 4d 21h` — and clicking one opens the plugin's page, which is split into
+One bar per account stands on that account's **current session** — the short
+rolling window, never the weekly limit — so a row labelled only with the account
+name means the same thing on every account. A provider that reports no session
+window, as Cursor does not, falls back to the only window it has.
+`footerBars: window` draws every window instead, each with its own label.
+
+Each bar's tooltip carries the whole reading — `Claude — Current session: 4% used ·
+Resets in 3h 20m` — and clicking one opens the plugin's page, which is split into
 a small display section and one section per provider:
 
 ```
@@ -87,7 +93,7 @@ button stays, as the keyboard- and tooltip-accessible way to open the page.
 | Setting            | Default   | Effect                                                                  |
 | ------------------ | --------- | ----------------------------------------------------------------------- |
 | `displayMode`      | `used`    | `used` or `remaining` for every bar and the CLI                         |
-| `footerBars`       | `account` | Footer strip: one bar per `account`, one per `window`, or `off`          |
+| `footerBars`       | `account` | Footer strip: one session bar per `account`, one per `window`, or `off`  |
 | `refreshMinutes`   | `5`       | Background refresh interval (`2`, `5`, `15`, `60`)                      |
 | `showDisconnected` | `false`   | Also list providers that are installed but not signed in                |
 
