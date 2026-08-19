@@ -23,11 +23,21 @@ import {
   CREDENTIAL_FILE_NAMES,
   claudeKeychainService,
   claudePlanLabel,
+  codexAccessTokenExpiresAt,
   parseClaudeAccountEmail,
   parseClaudeCredentials,
   parseCodexAuth,
   parseCursorAuth,
+  withRefreshedClaudeCredentials,
+  withRefreshedCodexAuth,
 } from "./lib/credentials";
+import {
+  CLAUDE_TOKEN_URLS,
+  isExpired,
+  parseRefreshResponse,
+  refreshRequest,
+  type RefreshedTokens,
+} from "./lib/token-refresh";
 import {
   normalizeClaudeUsage,
   normalizeCodexUsage,
@@ -46,10 +56,12 @@ import {
 import {
   PROVIDER_KINDS,
   PROVIDER_LABELS,
+  isAccountVisible,
   sortAccounts,
   summarize,
   formatBarValue,
   formatResetHint,
+  statusHint,
   statusLabel,
   type AccountUsage,
   type DisplayMode,
@@ -63,7 +75,8 @@ const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_OAUTH_BETA_HEADER = "oauth-2025-04-20";
 const CLAUDE_USER_AGENT = "claude-code/2.1.0";
 const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
-const CURSOR_DASHBOARD_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService";
+const CURSOR_DASHBOARD_URL =
+  "https://api2.cursor.sh/aiserver.v1.DashboardService";
 const CURSOR_KEYCHAIN_SERVICE = "cursor-access-token";
 /** Isolated sign-in profiles live under the host's home, out of the way. */
 const PROFILE_PARENT_DIRECTORY = ".bb-provider-usage";
@@ -77,8 +90,12 @@ const REALTIME_CHANNEL = "usage";
 // ---------------------------------------------------------------------------
 
 const credentialSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("profile-dir"), path: z.string().min(1) }).strict(),
-  z.object({ type: z.literal("keychain"), service: z.string().min(1) }).strict(),
+  z
+    .object({ type: z.literal("profile-dir"), path: z.string().min(1) })
+    .strict(),
+  z
+    .object({ type: z.literal("keychain"), service: z.string().min(1) })
+    .strict(),
   z
     .object({
       type: z.literal("token"),
@@ -129,7 +146,13 @@ const accountUsageSchema = z.object({
   hostName: z.string().nullable(),
   accountEmail: z.string().nullable(),
   planLabel: z.string().nullable(),
-  status: z.enum(["ok", "not_installed", "unauthenticated", "expired", "error"]),
+  status: z.enum([
+    "ok",
+    "not_installed",
+    "unauthenticated",
+    "expired",
+    "error",
+  ]),
   message: z.string().nullable(),
   windows: z.array(usageWindowSchema),
   fetchedAt: z.number(),
@@ -222,6 +245,20 @@ export const rpcContract = defineRpcContract({
       summary: z.string(),
     }),
   },
+  /**
+   * The same sign-in, pointed at an account that is already connected. The
+   * account keeps its id, its label, and its place in the list; only the
+   * credential behind it is replaced, so a re-auth reads as the row recovering
+   * rather than as a new account appearing beside a dead one.
+   */
+  beginReauth: {
+    input: z.object({ accountId: z.string().min(1) }).strict(),
+    output: z.object({
+      loginId: z.string(),
+      profileDirectory: z.string(),
+      summary: z.string(),
+    }),
+  },
   loginStatus: {
     input: z.object({ loginId: z.string().min(1) }).strict(),
     output: z.object({
@@ -304,7 +341,9 @@ async function fetchClaudeUsage(
   }
   if (response.status === 429) {
     return {
-      ...probeError("Claude usage is rate limited right now. Try again shortly."),
+      ...probeError(
+        "Claude usage is rate limited right now. Try again shortly.",
+      ),
       planLabel,
       accountEmail,
     };
@@ -469,7 +508,14 @@ export default async function plugin(bb: BbPluginApi) {
       return null;
     }
     for (const args of [
-      ["find-generic-password", "-s", service, "-a", process.env.USER ?? "", "-w"],
+      [
+        "find-generic-password",
+        "-s",
+        service,
+        "-a",
+        process.env.USER ?? "",
+        "-w",
+      ],
       ["find-generic-password", "-s", service, "-w"],
     ]) {
       try {
@@ -519,7 +565,10 @@ export default async function plugin(bb: BbPluginApi) {
       return { raw: null, directory: null };
     }
     if (credential.type === "keychain") {
-      return { raw: await readKeychainSecret(credential.service), directory: null };
+      return {
+        raw: await readKeychainSecret(credential.service),
+        directory: null,
+      };
     }
     const raw = await readHostFile(
       credentialFilePath(account.kind, credential.path),
@@ -548,7 +597,8 @@ export default async function plugin(bb: BbPluginApi) {
     const separator = directory.includes("\\") ? "\\" : "/";
     const parent = directory.slice(0, directory.lastIndexOf(separator));
     const inside = `${directory}${separator}.claude.json`;
-    const beside = parent.length > 0 ? `${parent}${separator}.claude.json` : null;
+    const beside =
+      parent.length > 0 ? `${parent}${separator}.claude.json` : null;
     const order = isDefaultClaudeProfile(directory)
       ? [beside, inside]
       : [inside, beside];
@@ -584,6 +634,20 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
+   * Where a credential was read from, so a renewed one can be put back exactly
+   * there. Claude on macOS keeps the live copy in the keychain and the file
+   * beside it goes stale, so the two are not interchangeable.
+   */
+  type CredentialLocation =
+    | { type: "file"; path: string; hostId: string | null }
+    | { type: "keychain"; service: string };
+
+  interface CredentialCandidate {
+    raw: string;
+    location: CredentialLocation;
+  }
+
+  /**
    * Where a Claude profile's live token could be, best first. On macOS the
    * profile's `.credentials.json` is at most a stale copy of what the keychain
    * holds, so the keychain is read the way the harness reads it, instead of
@@ -593,7 +657,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function claudeCredentialCandidates(
     account: StoredAccount,
     payload: { raw: string | null; directory: string | null },
-  ): Promise<string[]> {
+  ): Promise<CredentialCandidate[]> {
     const directory = payload.directory;
     const services =
       directory === null || !(await isServerHost(account.hostId))
@@ -602,11 +666,170 @@ export default async function plugin(bb: BbPluginApi) {
           ? [CLAUDE_KEYCHAIN_SERVICE_PREFIX, claudeKeychainService(directory)]
           : [claudeKeychainService(directory)];
     const fromKeychain = await Promise.all(
-      services.map(async (service) => readKeychainSecret(service)),
+      services.map(async (service): Promise<CredentialCandidate | null> => {
+        const raw = await readKeychainSecret(service);
+        return raw === null
+          ? null
+          : { raw, location: { type: "keychain", service } };
+      }),
     );
-    return [...fromKeychain, payload.raw].filter(
-      (raw): raw is string => raw !== null,
+    const fromFile: CredentialCandidate | null =
+      payload.raw === null || directory === null
+        ? null
+        : {
+            raw: payload.raw,
+            location: {
+              type: "file",
+              path: credentialFilePath("claude", directory),
+              hostId: account.hostId,
+            },
+          };
+    return [...fromKeychain, fromFile].filter(
+      (candidate): candidate is CredentialCandidate => candidate !== null,
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // Renewing a token this plugin owns
+  // -------------------------------------------------------------------------
+
+  /**
+   * Puts a renewed credential back where it was read from.
+   *
+   * Only ever called for a profile this plugin created, which is checked by the
+   * caller: every other credential belongs to the harness that wrote it.
+   */
+  async function writeCredentialMaterial(
+    location: CredentialLocation,
+    content: string,
+  ): Promise<boolean> {
+    try {
+      if (location.type === "file") {
+        // Tokens, so the same permissions the harnesses use. `null` already
+        // means BB's primary host, which the args omit rather than name.
+        const write = { path: location.path, content, mode: 0o600 };
+        await bb.sdk.files.write(
+          location.hostId === null
+            ? write
+            : { ...write, hostId: location.hostId },
+        );
+        return true;
+      }
+      // `-U` updates the entry in place rather than failing on a duplicate.
+      // The secret goes on argv, which is what every tool driving `security`
+      // does; it is briefly visible to a process listing on this machine, which
+      // already holds the credential this is renewing.
+      await execFileAsync(
+        "security",
+        [
+          "add-generic-password",
+          "-U",
+          "-s",
+          location.service,
+          "-a",
+          process.env.USER ?? "",
+          "-w",
+          content,
+        ],
+        { timeout: 10_000 },
+      );
+      return true;
+    } catch (error) {
+      bb.log.warn(
+        `could not store the renewed credential: ${errorMessage(error)}`,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Trades a refresh token for a fresh access token at the provider's own OAuth
+   * endpoint. Anthropic moved hosts and still serves tokens minted before the
+   * move on the old one, so its endpoints are tried in turn.
+   */
+  async function requestRefreshedTokens(
+    kind: "claude" | "codex",
+    refreshToken: string,
+  ): Promise<RefreshedTokens | null> {
+    const attempts = kind === "claude" ? CLAUDE_TOKEN_URLS.length : 1;
+    for (let index = 0; index < attempts; index += 1) {
+      const request = refreshRequest(kind, refreshToken, index);
+      try {
+        const response = await fetch(request.url, {
+          method: "POST",
+          headers: { ...request.headers, Accept: "application/json" },
+          body: request.body,
+          signal: AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS),
+        });
+        if (!response.ok) {
+          bb.log.warn(
+            `${kind} token refresh rejected by ${request.url} (HTTP ${response.status})`,
+          );
+          continue;
+        }
+        const tokens = parseRefreshResponse(
+          await response.json(),
+          refreshToken,
+          Date.now(),
+        );
+        if (tokens !== null) {
+          return tokens;
+        }
+      } catch (error) {
+        bb.log.warn(`${kind} token refresh failed: ${errorMessage(error)}`);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Renews an aged-out token, but only inside a profile this plugin created for
+   * one of its own sign-ins.
+   *
+   * That restriction is the whole point. A harness's profile belongs to the tool
+   * that wrote it, and these providers rotate the refresh token on every use, so
+   * renewing one here would invalidate the copy Claude Code or the Codex CLI
+   * still holds and sign that tool out. Those accounts report `expired` instead
+   * and offer a re-auth. This plugin's own profiles have no such owner: nothing
+   * else will ever renew them, so without this they go quiet within hours.
+   *
+   * The new token is stored before it is used — both providers invalidate the
+   * old refresh token immediately, so one that is not persisted is one the next
+   * refresh cannot use.
+   */
+  async function renewOwnedCredential(args: {
+    account: StoredAccount;
+    kind: "claude" | "codex";
+    refreshToken: string | null;
+    candidate: CredentialCandidate;
+  }): Promise<RefreshedTokens | null> {
+    if (
+      args.refreshToken === null ||
+      !isPluginOwnedProfile(args.account.credential)
+    ) {
+      return null;
+    }
+    const tokens = await requestRefreshedTokens(args.kind, args.refreshToken);
+    if (tokens === null) {
+      return null;
+    }
+    const updated =
+      args.kind === "claude"
+        ? withRefreshedClaudeCredentials(args.candidate.raw, tokens)
+        : withRefreshedCodexAuth(args.candidate.raw, tokens, new Date());
+    if (updated === null) {
+      bb.log.warn(
+        "renewed a token but its credential file could not be rewritten",
+      );
+      return null;
+    }
+    if (!(await writeCredentialMaterial(args.candidate.location, updated))) {
+      // The rotated refresh token could not be stored, so using the access
+      // token now would strand the account on the next refresh.
+      return null;
+    }
+    bb.log.info(`renewed the ${args.kind} token for ${args.account.label}`);
+    return tokens;
   }
 
   async function probeClaude(
@@ -624,23 +847,32 @@ export default async function plugin(bb: BbPluginApi) {
       if (candidates.length === 0) {
         return probeError("No Claude credentials found for this account.");
       }
-      for (const raw of candidates) {
-        const credential = parseClaudeCredentials(raw);
+      for (const candidate of candidates) {
+        const credential = parseClaudeCredentials(candidate.raw);
         if (!credential) {
-          const bare = rawKeychainToken(account.credential, raw);
+          const bare = rawKeychainToken(account.credential, candidate.raw);
           if (bare) {
             accessToken = bare;
             break;
           }
           continue;
         }
-        if (
-          credential.expiresAt !== null &&
-          Date.now() >= credential.expiresAt
-        ) {
-          // Claude Code owns this token and refreshes it on its own next run.
-          expiredPlanLabel ??= claudePlanLabel(credential);
-          continue;
+        if (isExpired(credential.expiresAt, Date.now())) {
+          // Renewable only inside a profile this plugin owns. Claude Code owns
+          // its own, and refreshes it on its next run.
+          const renewed = await renewOwnedCredential({
+            account,
+            kind: "claude",
+            refreshToken: credential.refreshToken,
+            candidate,
+          });
+          if (renewed === null) {
+            expiredPlanLabel ??= claudePlanLabel(credential);
+            continue;
+          }
+          accessToken = renewed.accessToken;
+          planLabel = claudePlanLabel(credential);
+          break;
         }
         accessToken = credential.accessToken;
         planLabel = claudePlanLabel(credential);
@@ -658,13 +890,16 @@ export default async function plugin(bb: BbPluginApi) {
             };
       }
     }
-    const accountEmail = await readClaudeEmail(payload.directory, account.hostId);
+    const accountEmail = await readClaudeEmail(
+      payload.directory,
+      account.hostId,
+    );
     return fetchClaudeUsage(accessToken, planLabel, accountEmail);
   }
 
   async function probeCodex(
     account: StoredAccount,
-    payload: { raw: string | null },
+    payload: { raw: string | null; directory: string | null },
   ): Promise<ProbeResult> {
     if (account.credential.type === "token") {
       return fetchCodexUsage(
@@ -689,8 +924,34 @@ export default async function plugin(bb: BbPluginApi) {
         "This Codex account signs in with an API key, which has no subscription limits.",
       );
     }
+
+    // `auth.json` records no expiry of its own, so the token's `exp` claim is
+    // what says whether it is still good.
+    let accessToken = credential.accessToken;
+    if (
+      payload.directory !== null &&
+      isExpired(codexAccessTokenExpiresAt(accessToken), Date.now())
+    ) {
+      const renewed = await renewOwnedCredential({
+        account,
+        kind: "codex",
+        refreshToken: credential.refreshToken,
+        candidate: {
+          raw: payload.raw,
+          location: {
+            type: "file",
+            path: credentialFilePath("codex", payload.directory),
+            hostId: account.hostId,
+          },
+        },
+      });
+      if (renewed !== null) {
+        accessToken = renewed.accessToken;
+      }
+    }
+
     return fetchCodexUsage(
-      credential.accessToken,
+      accessToken,
       credential.accountId,
       credential.accountEmail,
       credential.isFedramp,
@@ -807,6 +1068,81 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  /**
+   * True for an isolated profile this plugin created for one of its own
+   * sign-ins. Only these are ever deleted or written to: everything else is a
+   * harness's own directory, which this plugin only reads.
+   */
+  function isPluginOwnedProfile(credential: UsageCredential): boolean {
+    return (
+      credential.type === "profile-dir" &&
+      credential.path.split(/[\\/]/u).includes(PROFILE_PARENT_DIRECTORY)
+    );
+  }
+
+  interface ReauthOutcome {
+    ok: boolean;
+    error: string | null;
+    status: ProbeResult["status"] | null;
+    /** The profile the account just stopped using, when it is ours to remove. */
+    staleProfile: { path: string; hostId: string | null } | null;
+  }
+
+  /**
+   * Points an account that is already connected at a freshly signed-in
+   * credential. The record keeps its id, label, and creation time, so the row
+   * recovers in place rather than being replaced by a second row beside a dead
+   * one — which is what disconnect-then-reconnect would leave behind.
+   */
+  async function reauthStoredAccount(
+    accountId: string,
+    credential: UsageCredential,
+    hostId: string,
+  ): Promise<ReauthOutcome> {
+    const stored = await listStoredAccounts();
+    const existing = stored.find((account) => account.id === accountId);
+    if (!existing) {
+      return {
+        ok: false,
+        error: "That account is no longer connected.",
+        status: null,
+        staleProfile: null,
+      };
+    }
+    const updated: StoredAccount = { ...existing, credential, hostId };
+    const probe = await probeAccount(updated);
+    if (probe.status === "error") {
+      return {
+        ok: false,
+        error: probe.message,
+        status: null,
+        staleProfile: null,
+      };
+    }
+    await bb.storage.kv.set(`${ACCOUNT_KEY_PREFIX}${updated.id}`, updated);
+    bb.realtime.publish(REALTIME_CHANNEL, { reason: "reauthenticated" });
+
+    const previous = existing.credential;
+    // Only a profile this plugin made, that the account has actually stopped
+    // using, and that no other account still points at.
+    const stale =
+      isPluginOwnedProfile(previous) &&
+      previous.type === "profile-dir" &&
+      !(
+        credential.type === "profile-dir" && credential.path === previous.path
+      ) &&
+      !stored.some(
+        (account) =>
+          account.id !== accountId &&
+          account.credential.type === "profile-dir" &&
+          account.credential.path === previous.path,
+      )
+        ? { path: previous.path, hostId: existing.hostId }
+        : null;
+
+    return { ok: true, error: null, status: probe.status, staleProfile: stale };
+  }
+
   // -------------------------------------------------------------------------
   // Collecting a snapshot
   // -------------------------------------------------------------------------
@@ -835,7 +1171,8 @@ export default async function plugin(bb: BbPluginApi) {
               hostName: host.name,
               accountEmail:
                 "accountEmail" in entry ? (entry.accountEmail ?? null) : null,
-              planLabel: "planLabel" in entry ? (entry.planLabel ?? null) : null,
+              planLabel:
+                "planLabel" in entry ? (entry.planLabel ?? null) : null,
               status: entry.status,
               message: "message" in entry ? entry.message : null,
               windows: "windows" in entry ? entry.windows : [],
@@ -968,7 +1305,9 @@ export default async function plugin(bb: BbPluginApi) {
     ]);
     const trackedServices = new Set(
       stored.flatMap((account) =>
-        account.credential.type === "keychain" ? [account.credential.service] : [],
+        account.credential.type === "keychain"
+          ? [account.credential.service]
+          : [],
       ),
     );
     const candidates: UsageCandidate[] = [];
@@ -1073,6 +1412,12 @@ export default async function plugin(bb: BbPluginApi) {
     terminalGone: boolean;
     /** How much output the last submitted code answered. */
     answeredOffset: number;
+    /**
+     * Set when this flow is renewing an account that is already connected,
+     * rather than adding one. On success the stored record keeps its id and
+     * label and only its credential changes.
+     */
+    reauthAccountId: string | null;
   }
 
   /**
@@ -1089,7 +1434,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const primary = (await bb.sdk.system.config()).primaryHostId;
     if (primary === null) {
-      throw new Error("No machine is connected to BB, so a sign-in cannot run.");
+      throw new Error(
+        "No machine is connected to BB, so a sign-in cannot run.",
+      );
     }
     return primary;
   }
@@ -1107,21 +1454,36 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
+   * Removes an isolated profile this plugin created — an abandoned sign-in, or
+   * one a re-auth has replaced. Guarded on the parent directory so a bug here
+   * can never reach a harness's own profile, which this plugin only reads.
+   */
+  async function removeIsolatedProfile(
+    path: string,
+    hostId: string | null,
+  ): Promise<void> {
+    if (!path.split(/[\\/]/u).includes(PROFILE_PARENT_DIRECTORY)) {
+      bb.log.warn(
+        `refusing to remove a profile this plugin does not own: ${path}`,
+      );
+      return;
+    }
+    try {
+      const remove = { path, recursive: true };
+      await bb.sdk.files.remove(
+        hostId === null ? remove : { ...remove, hostId },
+      );
+    } catch (error) {
+      bb.log.warn(`could not remove sign-in profile: ${errorMessage(error)}`);
+    }
+  }
+
+  /**
    * A sign-in that connected nothing leaves nothing behind. Only ever the
    * directory this plugin just created for that attempt.
    */
   async function discardLoginProfile(login: PendingLogin): Promise<void> {
-    try {
-      await bb.sdk.files.remove({
-        path: login.profileDirectory,
-        hostId: login.hostId,
-        recursive: true,
-      });
-    } catch (error) {
-      bb.log.warn(
-        `could not remove abandoned sign-in profile: ${errorMessage(error)}`,
-      );
-    }
+    await removeIsolatedProfile(login.profileDirectory, login.hostId);
   }
 
   /**
@@ -1136,7 +1498,9 @@ export default async function plugin(bb: BbPluginApi) {
         sinceSeq: login.nextSeq,
       });
       login.output += output.chunks
-        .map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8"))
+        .map((chunk) =>
+          Buffer.from(chunk.dataBase64, "base64").toString("utf8"),
+        )
         .join("");
       login.nextSeq = output.nextSeq;
     } catch (error) {
@@ -1185,6 +1549,7 @@ export default async function plugin(bb: BbPluginApi) {
     kind: ProviderKind;
     label: string;
     hostId: string | null;
+    reauthAccountId?: string;
   }): Promise<{ loginId: string; profileDirectory: string; summary: string }> {
     const support = PROVIDER_LOGIN[request.kind];
     const hostId = await resolveLoginHostId(request.hostId);
@@ -1194,7 +1559,11 @@ export default async function plugin(bb: BbPluginApi) {
     // An isolated profile keeps this account's credentials out of the harness's
     // own directory, so the machine's existing sign-in stays untouched.
     const profileDirectory = `${home}${separator}${PROFILE_PARENT_DIRECTORY}${separator}${request.kind}-${id}`;
-    await bb.sdk.files.mkdir({ path: profileDirectory, hostId, recursive: true });
+    await bb.sdk.files.mkdir({
+      path: profileDirectory,
+      hostId,
+      recursive: true,
+    });
 
     const terminal = await bb.sdk.terminals.create({
       cols: LOGIN_TERMINAL_COLUMNS,
@@ -1220,6 +1589,7 @@ export default async function plugin(bb: BbPluginApi) {
       nextSeq: 0,
       terminalGone: false,
       answeredOffset: 0,
+      reauthAccountId: request.reauthAccountId ?? null,
     });
     return { loginId: id, profileDirectory, summary: support.summary };
   }
@@ -1264,6 +1634,43 @@ export default async function plugin(bb: BbPluginApi) {
       login.settled = true;
       pendingLogins.delete(loginId);
       await closeLoginTerminal(login);
+
+      if (login.reauthAccountId !== null) {
+        const outcome = await reauthStoredAccount(
+          login.reauthAccountId,
+          credential,
+          login.hostId,
+        );
+        if (!outcome.ok) {
+          // The account keeps the credential it had; this attempt leaves
+          // nothing behind.
+          await discardLoginProfile(login);
+          return {
+            state: "failed",
+            url: progress.url,
+            userCode: progress.userCode,
+            message: `Signed in, but the account could not report usage: ${outcome.error}`,
+            snapshot: null,
+          };
+        }
+        if (outcome.staleProfile !== null) {
+          await removeIsolatedProfile(
+            outcome.staleProfile.path,
+            outcome.staleProfile.hostId,
+          );
+        }
+        return {
+          state: "connected",
+          url: null,
+          userCode: null,
+          message:
+            outcome.status === "ok"
+              ? null
+              : `Reconnected, and the provider currently reports "${outcome.status}".`,
+          snapshot: await refreshSnapshot(),
+        };
+      }
+
       const outcome = await connectStoredAccount({
         kind: login.kind,
         label: login.label,
@@ -1353,6 +1760,20 @@ export default async function plugin(bb: BbPluginApi) {
     async beginLogin(request) {
       return beginProviderLogin(request);
     },
+    async beginReauth({ accountId }) {
+      const account = (await listStoredAccounts()).find(
+        (candidate) => candidate.id === accountId,
+      );
+      if (!account) {
+        throw new Error("That account is no longer connected.");
+      }
+      return beginProviderLogin({
+        kind: account.kind,
+        label: account.label,
+        hostId: account.hostId,
+        reauthAccountId: account.id,
+      });
+    },
     async loginStatus({ loginId }) {
       return readLoginStatus(loginId);
     },
@@ -1421,7 +1842,10 @@ export default async function plugin(bb: BbPluginApi) {
         const { refreshMinutes } = await settings.get();
         // Sleeps must wake on abort, or a reload reports "service did not stop".
         const sleep = Promise.withResolvers<void>();
-        const timer = setTimeout(sleep.resolve, Number(refreshMinutes) * 60_000);
+        const timer = setTimeout(
+          sleep.resolve,
+          Number(refreshMinutes) * 60_000,
+        );
         signal.addEventListener(
           "abort",
           () => {
@@ -1449,7 +1873,7 @@ export default async function plugin(bb: BbPluginApi) {
   function renderSnapshot(snapshot: UsageSnapshot, mode: DisplayMode): string {
     const lines: string[] = [summarize(snapshot.accounts, mode), ""];
     for (const account of snapshot.accounts) {
-      if (account.status !== "ok" && !snapshot.showDisconnected) {
+      if (!isAccountVisible(account, snapshot.showDisconnected)) {
         continue;
       }
       const identity = [
@@ -1464,6 +1888,16 @@ export default async function plugin(bb: BbPluginApi) {
       );
       if (account.status !== "ok") {
         lines.push(`  ${statusLabel(account)}`);
+        const hint = statusHint(account);
+        if (hint !== null) {
+          lines.push(`  ${hint}`);
+        }
+        if (account.source === "custom") {
+          lines.push(
+            `  Re-authenticate from the plugin's page, or: bb usage disconnect ${account.key.slice("custom:".length)}`,
+          );
+        }
+        lines.push("");
         continue;
       }
       if (account.windows.length === 0) {
@@ -1611,10 +2045,16 @@ export default async function plugin(bb: BbPluginApi) {
       if (command === "discover") {
         const candidates = await discoverCandidates();
         if (wantsJson) {
-          return { exitCode: 0, stdout: JSON.stringify({ candidates }, null, 2) };
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ candidates }, null, 2),
+          };
         }
         if (candidates.length === 0) {
-          return { exitCode: 0, stdout: "No additional provider profiles found." };
+          return {
+            exitCode: 0,
+            stdout: "No additional provider profiles found.",
+          };
         }
         return {
           exitCode: 0,
@@ -1683,7 +2123,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (command === "disconnect") {
         const id = argv[1];
         if (!id) {
-          return { exitCode: 2, stderr: "Usage: bb usage disconnect <accountId>" };
+          return {
+            exitCode: 2,
+            stderr: "Usage: bb usage disconnect <accountId>",
+          };
         }
         const stored = await listStoredAccounts();
         if (!stored.some((account) => account.id === id)) {

@@ -213,6 +213,55 @@ export function statusLabel(account: AccountUsage): string {
   }
 }
 
+/**
+ * What to do about a row that is not reporting. A `custom` account was
+ * connected here, so this plugin can sign it in again; a `default` row is the
+ * machine's own harness session, which only that machine's CLI should touch.
+ */
+export function statusHint(account: AccountUsage): string | null {
+  if (account.status === "ok") {
+    return null;
+  }
+  if (account.status === "error") {
+    // The probe's own message is more specific than anything generic here, and
+    // the row already prints it.
+    return null;
+  }
+  if (account.source === "default") {
+    return account.status === "not_installed"
+      ? "This provider's CLI is not installed on that machine."
+      : `Sign in again with the ${PROVIDER_LABELS[account.kind]} CLI on ${account.hostName ?? "that machine"}.`;
+  }
+  return account.status === "expired"
+    ? "This account's sign-in has aged out and could not be renewed automatically."
+    : "This account is no longer signed in.";
+}
+
+/**
+ * Whether a row belongs on screen.
+ *
+ * An account connected in this plugin always shows, whatever it is reporting:
+ * hiding it strands the record, since removing or re-authenticating it are
+ * things only its own row offers. A harness row that has *lost* a working
+ * session (`expired`, or a probe that errored) also shows, because that is a
+ * change worth surfacing rather than a row quietly going missing.
+ *
+ * The setting keeps its original job: hiding providers that were never signed
+ * in here, where there is nothing to report and nothing was lost.
+ */
+export function isAccountVisible(
+  account: AccountUsage,
+  showDisconnected: boolean,
+): boolean {
+  return (
+    showDisconnected ||
+    account.source === "custom" ||
+    account.status === "ok" ||
+    account.status === "expired" ||
+    account.status === "error"
+  );
+}
+
 /** Defaults first, then customs; both alphabetical by label within a host. */
 export function sortAccounts(accounts: AccountUsage[]): AccountUsage[] {
   return [...accounts].sort((left, right) => {

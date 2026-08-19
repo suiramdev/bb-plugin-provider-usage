@@ -55,7 +55,9 @@ const SNAPSHOT: UsageSnapshot = {
 };
 
 function footerStrip(): HTMLElement | null {
-  return document.querySelector<HTMLElement>("[data-provider-usage-footer-bars]");
+  return document.querySelector<HTMLElement>(
+    "[data-provider-usage-footer-bars]",
+  );
 }
 
 function barWidths(): string[] {
@@ -78,7 +80,8 @@ function barColors(): string[] {
 
 let snapshot: UsageSnapshot;
 let fetchMock: Mock;
-let mounted: Awaited<ReturnType<typeof mountPluginContentScripts>> | null = null;
+let mounted: Awaited<ReturnType<typeof mountPluginContentScripts>> | null =
+  null;
 
 beforeEach(() => {
   snapshot = structuredClone(SNAPSHOT);
@@ -239,10 +242,16 @@ test("the page splits into a display section and one section per provider", asyn
 
 test("a provider section lists only its own accounts", async () => {
   const app = await loadPluginApp(() => import("./app"));
-  const claude = app.settingsSections.find((section) => section.id === "claude");
+  const claude = app.settingsSections.find(
+    (section) => section.id === "claude",
+  );
   const codex = app.settingsSections.find((section) => section.id === "codex");
 
-  const claudeSlot = renderSlot(claude!, {}, { rpc: { snapshot: () => snapshot } });
+  const claudeSlot = renderSlot(
+    claude!,
+    {},
+    { rpc: { snapshot: () => snapshot } },
+  );
   await claudeSlot.findByText("Claude");
   expect(claudeSlot.queryByText("Codex")).toBeNull();
   await claudeSlot.findByText("Add new account");
@@ -250,7 +259,11 @@ test("a provider section lists only its own accounts", async () => {
 
   // The signed-out Codex row is hidden like everywhere else, so the section
   // explains itself instead of rendering an empty list.
-  const codexSlot = renderSlot(codex!, {}, { rpc: { snapshot: () => snapshot } });
+  const codexSlot = renderSlot(
+    codex!,
+    {},
+    { rpc: { snapshot: () => snapshot } },
+  );
   await codexSlot.findByText(/No Codex account is reporting usage/u);
   codexSlot.lifecycle.unmount();
 });
@@ -287,9 +300,107 @@ test("Add new account offers that provider's own sign-in flow", async () => {
   // The provider's own device code and link are what the dialog shows.
   await slot.findByText("QWER-1234");
   await slot.findByText("https://auth.openai.com/codex/device");
-  expect(
-    slot.inspection.rpcCalls.map((call) => call.method),
-  ).toContain("beginLogin");
+  expect(slot.inspection.rpcCalls.map((call) => call.method)).toContain(
+    "beginLogin",
+  );
 
+  slot.lifecycle.unmount();
+});
+
+/** An account connected in the plugin whose sign-in has died. */
+const STALE_ACCOUNT: UsageSnapshot["accounts"][number] = {
+  key: "custom:acct_1",
+  source: "custom",
+  kind: "claude",
+  label: "Claude (work)",
+  hostId: "host_1",
+  hostName: "MacBook",
+  accountEmail: "work@example.com",
+  planLabel: "Max (5x)",
+  status: "expired",
+  message: null,
+  windows: [],
+  fetchedAt: Date.parse("2026-08-18T10:00:00Z"),
+};
+
+test("an account connected here stays listed when its sign-in dies", async () => {
+  snapshot.accounts.push(STALE_ACCOUNT);
+  const app = await loadPluginApp(() => import("./app"));
+  const claude = app.settingsSections.find(
+    (section) => section.id === "claude",
+  );
+
+  const slot = renderSlot(claude!, {}, { rpc: { snapshot: () => snapshot } });
+
+  // Visible without opting into unavailable accounts: its row is the only
+  // place offering to fix or remove it.
+  await slot.findByText("Claude (work)");
+  await slot.findByText("Session expired");
+  await slot.findByText(/could not be renewed automatically/u);
+  await slot.findByText("Re-authenticate");
+  slot.lifecycle.unmount();
+});
+
+test("a working account offers no re-authentication, and a harness row never does", async () => {
+  snapshot.accounts.push({ ...STALE_ACCOUNT, status: "ok" });
+  // A harness row that has lost its session shows, but signing it in again
+  // belongs to that machine's own CLI.
+  snapshot.accounts.push({
+    ...SNAPSHOT.accounts[0]!,
+    key: "default:host_2:claude",
+    status: "expired",
+    windows: [],
+  });
+  const app = await loadPluginApp(() => import("./app"));
+  const claude = app.settingsSections.find(
+    (section) => section.id === "claude",
+  );
+
+  const slot = renderSlot(claude!, {}, { rpc: { snapshot: () => snapshot } });
+
+  await slot.findByText("Claude (work)");
+  await slot.findByText(/Sign in again with the Claude CLI/u);
+  expect(slot.queryByText("Re-authenticate")).toBeNull();
+  slot.lifecycle.unmount();
+});
+
+test("Re-authenticate runs the provider's sign-in against the existing account", async () => {
+  snapshot.accounts.push(STALE_ACCOUNT);
+  const beginReauth = vi.fn(() => ({
+    loginId: "login_9",
+    profileDirectory: "/Users/me/.bb-provider-usage/claude-login_9",
+    summary: "claude summary",
+  }));
+  const app = await loadPluginApp(() => import("./app"));
+  const claude = app.settingsSections.find(
+    (section) => section.id === "claude",
+  );
+
+  const slot = renderSlot(
+    claude!,
+    {},
+    {
+      rpc: {
+        snapshot: () => snapshot,
+        beginReauth,
+        loginStatus: () => ({
+          state: "awaiting-code",
+          url: "https://claude.com/oauth/authorize",
+          userCode: null,
+          message: null,
+          snapshot: null,
+        }),
+      },
+    },
+  );
+
+  (await slot.findByText("Re-authenticate")).click();
+  (await slot.findByText("Sign in with Claude")).click();
+
+  // Bound to the account that is already connected, so the credential lands on
+  // it instead of adding a second row beside it.
+  await vi.waitFor(() =>
+    expect(beginReauth).toHaveBeenCalledWith({ accountId: "acct_1" }),
+  );
   slot.lifecycle.unmount();
 });

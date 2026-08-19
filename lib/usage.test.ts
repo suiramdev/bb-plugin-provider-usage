@@ -3,7 +3,9 @@ import {
   barPercent,
   formatBarValue,
   formatResetHint,
+  isAccountVisible,
   severityOf,
+  statusHint,
   sortAccounts,
   summarize,
   type AccountUsage,
@@ -69,10 +71,14 @@ describe("reset hints", () => {
 
   test("formats minutes, hours, and days", () => {
     expect(formatResetHint("2026-08-18T10:30:00Z", now)).toBe("Resets in 30m");
-    expect(formatResetHint("2026-08-18T13:20:00Z", now)).toBe("Resets in 3h 20m");
+    expect(formatResetHint("2026-08-18T13:20:00Z", now)).toBe(
+      "Resets in 3h 20m",
+    );
     expect(formatResetHint("2026-08-18T14:00:00Z", now)).toBe("Resets in 4h");
     expect(formatResetHint("2026-08-21T10:00:00Z", now)).toBe("Resets in 3d");
-    expect(formatResetHint("2026-08-21T15:00:00Z", now)).toBe("Resets in 3d 5h");
+    expect(formatResetHint("2026-08-21T15:00:00Z", now)).toBe(
+      "Resets in 3d 5h",
+    );
   });
 
   test("past and unparsable timestamps degrade instead of throwing", () => {
@@ -106,15 +112,19 @@ describe("summarize", () => {
   });
 
   test("ignores accounts that are not reporting", () => {
-    expect(
-      summarize([account({ status: "unauthenticated" })], "used"),
-    ).toBe("No provider account is reporting usage.");
+    expect(summarize([account({ status: "unauthenticated" })], "used")).toBe(
+      "No provider account is reporting usage.",
+    );
     expect(summarize([], "used")).toBe("No provider accounts connected.");
   });
 
   test("follows the remaining display mode", () => {
     const summary = summarize(
-      [account({ windows: [{ label: "Weekly limit", usedPercent: 90, resetsAt: null }] })],
+      [
+        account({
+          windows: [{ label: "Weekly limit", usedPercent: 90, resetsAt: null }],
+        }),
+      ],
       "remaining",
     );
     expect(summary).toBe("Claude — Weekly limit: 10% remaining");
@@ -133,5 +143,58 @@ describe("sortAccounts", () => {
       "Anthropic work",
       "Zed account",
     ]);
+  });
+});
+
+describe("what stays on screen", () => {
+  test("an account connected here is never hidden, whatever it reports", () => {
+    // It was added deliberately, and its own row is the only place offering to
+    // re-authenticate or remove it: hiding it strands the record.
+    for (const status of ["expired", "unauthenticated", "error"] as const) {
+      expect(
+        isAccountVisible(account({ source: "custom", status }), false),
+      ).toBe(true);
+    }
+  });
+
+  test("a harness row that lost a working session stays visible", () => {
+    expect(isAccountVisible(account({ status: "expired" }), false)).toBe(true);
+    expect(isAccountVisible(account({ status: "error" }), false)).toBe(true);
+  });
+
+  test("a harness never signed in here stays hidden until asked for", () => {
+    // Nothing was lost and there is nothing to report, which is what the
+    // setting exists to keep out of the list.
+    expect(
+      isAccountVisible(account({ status: "unauthenticated" }), false),
+    ).toBe(false);
+    expect(isAccountVisible(account({ status: "not_installed" }), false)).toBe(
+      false,
+    );
+    expect(isAccountVisible(account({ status: "not_installed" }), true)).toBe(
+      true,
+    );
+  });
+});
+
+describe("status hints", () => {
+  test("a connected account is told it can be signed in again here", () => {
+    expect(
+      statusHint(account({ source: "custom", status: "expired" })),
+    ).toContain("could not be renewed");
+  });
+
+  test("a harness row points at the machine that owns it", () => {
+    expect(
+      statusHint(account({ status: "expired", hostName: "MacBook" })),
+    ).toBe("Sign in again with the Claude CLI on MacBook.");
+  });
+
+  test("a working account has nothing to say, and an error speaks for itself", () => {
+    expect(statusHint(account({ status: "ok" }))).toBeNull();
+    // The probe's own message is more specific than any hint here.
+    expect(
+      statusHint(account({ status: "error", message: "boom" })),
+    ).toBeNull();
   });
 });

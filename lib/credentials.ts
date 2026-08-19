@@ -3,11 +3,17 @@
 // The plugin reads these files, it never writes them: the harness owns the
 // tokens and refreshes them on its next run. Refreshing here would rotate a
 // refresh token out from under the tool that owns it.
+//
+// The one exception is a profile this plugin created for its own sign-in, which
+// no harness ever runs against and nothing else would ever renew. The rewriters
+// at the bottom of this file serve that case alone; see token-refresh.ts.
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
 export interface ClaudeCredential {
   accessToken: string;
+  /** Renews the access token; null when the file carries no refresh token. */
+  refreshToken: string | null;
   /** Epoch ms; null when the file omits it. */
   expiresAt: number | null;
   subscriptionType: string | null;
@@ -16,6 +22,8 @@ export interface ClaudeCredential {
 
 export interface CodexChatGptCredential {
   accessToken: string;
+  /** Renews the access token; null when the file carries no refresh token. */
+  refreshToken: string | null;
   accountId: string;
   accountEmail: string | null;
   isFedramp: boolean;
@@ -29,6 +37,7 @@ export type CodexCredential =
 const claudeCredentialsFileSchema = z.object({
   claudeAiOauth: z.object({
     accessToken: z.string().min(1),
+    refreshToken: z.string().nullish(),
     expiresAt: z.number().nullish(),
     subscriptionType: z.string().nullish(),
     rateLimitTier: z.string().nullish(),
@@ -36,9 +45,7 @@ const claudeCredentialsFileSchema = z.object({
 });
 
 const claudeConfigSchema = z.object({
-  oauthAccount: z
-    .object({ emailAddress: z.string().nullish() })
-    .nullish(),
+  oauthAccount: z.object({ emailAddress: z.string().nullish() }).nullish(),
 });
 
 const codexAuthFileSchema = z.object({
@@ -47,6 +54,7 @@ const codexAuthFileSchema = z.object({
   tokens: z
     .object({
       access_token: z.string().nullish(),
+      refresh_token: z.string().nullish(),
       id_token: z.string().nullish(),
       account_id: z.string().nullish(),
     })
@@ -114,6 +122,7 @@ export function parseClaudeCredentials(raw: string): ClaudeCredential | null {
   const oauth = parsed.data.claudeAiOauth;
   return {
     accessToken: oauth.accessToken,
+    refreshToken: oauth.refreshToken ?? null,
     expiresAt: oauth.expiresAt ?? null,
     subscriptionType: oauth.subscriptionType ?? null,
     rateLimitTier: oauth.rateLimitTier ?? null,
@@ -167,6 +176,7 @@ export function parseCodexAuth(raw: string): CodexCredential | null {
   return {
     mode: "chatgpt",
     accessToken,
+    refreshToken: nonEmptyString(parsed.data.tokens?.refresh_token),
     accountId,
     accountEmail: identity.accountEmail,
     isFedramp: identity.isFedramp,
@@ -180,7 +190,11 @@ export function parseCodexAuth(raw: string): CodexCredential | null {
 export function codexIdentity(
   accessToken: string,
   idToken: string | null,
-): { accountId: string | null; accountEmail: string | null; isFedramp: boolean } {
+): {
+  accountId: string | null;
+  accountEmail: string | null;
+  isFedramp: boolean;
+} {
   let accountId: string | null = null;
   let accountEmail: string | null = null;
   let isFedramp = false;
@@ -208,6 +222,97 @@ export function parseCursorAuth(raw: string): { accessToken: string } | null {
     ? nonEmptyString(parsed.data.accessToken)
     : null;
   return accessToken ? { accessToken } : null;
+}
+
+/**
+ * When a Codex access token stops being valid, read from its own `exp` claim.
+ * `auth.json` records no expiry of its own — the CLI re-reads the token each
+ * run — so the token is the only thing that knows.
+ */
+export function codexAccessTokenExpiresAt(accessToken: string): number | null {
+  const exp = decodeJwtPayload(accessToken)?.exp;
+  return typeof exp === "number" && Number.isFinite(exp) ? exp * 1000 : null;
+}
+
+/** New tokens to fold into a credential file, as a refresh returns them. */
+export interface RefreshedCredential {
+  accessToken: string;
+  refreshToken: string;
+  /** Epoch ms. */
+  expiresAt: number;
+}
+
+/**
+ * The same credential document with new tokens in it.
+ *
+ * Both rewriters merge into whatever the file already held rather than
+ * rebuilding it: these files carry fields this plugin never reads, and a
+ * refresh must not be the thing that drops them. Only ever called for a profile
+ * this plugin created — see the header of this file.
+ */
+export function withRefreshedClaudeCredentials(
+  raw: string,
+  tokens: RefreshedCredential,
+): string | null {
+  const parsed = parseJson(raw);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const document = parsed as Record<string, unknown>;
+  const existing = document.claudeAiOauth;
+  const oauth =
+    existing !== null &&
+    typeof existing === "object" &&
+    !Array.isArray(existing)
+      ? (existing as Record<string, unknown>)
+      : {};
+  return `${JSON.stringify(
+    {
+      ...document,
+      claudeAiOauth: {
+        ...oauth,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresAt: tokens.expiresAt,
+      },
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+export function withRefreshedCodexAuth(
+  raw: string,
+  tokens: RefreshedCredential,
+  refreshedAt: Date,
+): string | null {
+  const parsed = parseJson(raw);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const document = parsed as Record<string, unknown>;
+  const existing = document.tokens;
+  const current =
+    existing !== null &&
+    typeof existing === "object" &&
+    !Array.isArray(existing)
+      ? (existing as Record<string, unknown>)
+      : {};
+  return `${JSON.stringify(
+    {
+      ...document,
+      tokens: {
+        ...current,
+        access_token: tokens.accessToken,
+        refresh_token: tokens.refreshToken,
+      },
+      // The Codex CLI stamps this on every refresh and reads it to decide when
+      // the next one is due, so a refresh here keeps its clock honest.
+      last_refresh: refreshedAt.toISOString(),
+    },
+    null,
+    2,
+  )}\n`;
 }
 
 /**

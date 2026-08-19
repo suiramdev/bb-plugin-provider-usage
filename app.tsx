@@ -7,7 +7,14 @@
 //
 // The sidebar footer strip is registered at the bottom as a content script,
 // because BB's footer slot is host-rendered chrome rather than a component.
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type {
@@ -25,7 +32,9 @@ import {
   barPercent,
   formatBarValue,
   formatResetHint,
+  isAccountVisible,
   severityOf,
+  statusHint,
   statusLabel,
   summarize,
   type AccountUsage,
@@ -160,14 +169,17 @@ function AccountRow({
   account,
   mode,
   onDisconnect,
+  onReauth,
 }: {
   account: AccountUsage;
   mode: DisplayMode;
   onDisconnect: (() => void) | null;
+  onReauth: (() => void) | null;
 }) {
   const identity = [account.planLabel, account.accountEmail, account.hostName]
     .filter((part): part is string => Boolean(part))
     .join(" · ");
+  const hint = statusHint(account);
   return (
     // No box of its own: BB wraps every settings section in a bordered surface,
     // so a bordered row here would be a card inside a card. The list's dividers
@@ -190,11 +202,18 @@ function AccountRow({
             <p className="truncate text-xs text-muted-foreground">{identity}</p>
           ) : null}
         </div>
-        {onDisconnect ? (
-          <Button size="sm" variant="ghost" onClick={onDisconnect}>
-            Remove
-          </Button>
-        ) : null}
+        <div className="flex shrink-0 items-center gap-1">
+          {onReauth ? (
+            <Button size="sm" variant="outline" onClick={onReauth}>
+              Re-authenticate
+            </Button>
+          ) : null}
+          {onDisconnect ? (
+            <Button size="sm" variant="ghost" onClick={onDisconnect}>
+              Remove
+            </Button>
+          ) : null}
+        </div>
       </div>
       {account.status === "ok" ? (
         account.windows.length > 0 ? (
@@ -213,8 +232,10 @@ function AccountRow({
             This account reports no usage windows.
           </p>
         )
-      ) : account.message ? (
-        <p className="mt-2 text-xs text-muted-foreground">{account.message}</p>
+      ) : (account.message ?? hint) ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          {account.message ?? hint}
+        </p>
       ) : null}
     </li>
   );
@@ -294,10 +315,16 @@ function CopyableUrl({ url }: { url: string }) {
 function ProviderSignIn({
   kind,
   label,
+  reauthAccountId,
   onConnected,
 }: {
   kind: ProviderKind;
   label: string;
+  /**
+   * Renews an account that is already connected, instead of adding one. The
+   * flow is identical; only the account the credential lands on differs.
+   */
+  reauthAccountId?: string;
   onConnected: (snapshot: UsageSnapshot) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -322,9 +349,11 @@ function ProviderSignIn({
     () => () => {
       const pending = activeLogin.current;
       if (pending !== null) {
-        void rpcRef.current.call("cancelLogin", { loginId: pending }).catch(() => {
-          // The plugin may already have settled or dropped it.
-        });
+        void rpcRef.current
+          .call("cancelLogin", { loginId: pending })
+          .catch(() => {
+            // The plugin may already have settled or dropped it.
+          });
       }
     },
     [],
@@ -372,8 +401,11 @@ function ProviderSignIn({
     setUserCode(null);
     setMessage(null);
     settled.current = false;
-    void rpcRef.current
-      .call("beginLogin", { kind, label, hostId: null })
+    void (
+      reauthAccountId === undefined
+        ? rpcRef.current.call("beginLogin", { kind, label, hostId: null })
+        : rpcRef.current.call("beginReauth", { accountId: reauthAccountId })
+    )
       .then((begun) => {
         activeLogin.current = begun.loginId;
         setLoginId(begun.loginId);
@@ -384,7 +416,7 @@ function ProviderSignIn({
         setMessage(error instanceof Error ? error.message : String(error));
       })
       .finally(() => setIsStarting(false));
-  }, [kind, label]);
+  }, [kind, label, reauthAccountId]);
 
   if (loginId === null) {
     return (
@@ -407,7 +439,8 @@ function ProviderSignIn({
         </p>
       ) : null}
 
-      {url !== null && (state === "awaiting-approval" || state === "awaiting-code") ? (
+      {url !== null &&
+      (state === "awaiting-approval" || state === "awaiting-code") ? (
         <div className="space-y-2">
           <p className="text-xs text-muted-foreground">
             Open this link and approve the sign-in:
@@ -793,17 +826,74 @@ function AddAccountDialog({
   );
 }
 
+/**
+ * Signing an existing account back in. Deliberately not the add dialog with a
+ * different title: there is no label to choose and no manual-credential path,
+ * because the account already knows what it is — only its credential is stale.
+ */
+function ReauthDialog({
+  account,
+  open,
+  onOpenChange,
+  onConnected,
+}: {
+  account: AccountUsage | null;
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+  onConnected: (snapshot: UsageSnapshot) => void;
+}) {
+  const connected = useCallback(
+    (snapshot: UsageSnapshot) => {
+      onConnected(snapshot);
+      onOpenChange(false);
+    },
+    [onConnected, onOpenChange],
+  );
+
+  if (account === null) {
+    return null;
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Reconnect {account.label}</DialogTitle>
+          <DialogDescription>
+            Sign in to {PROVIDER_LABELS[account.kind]} again for this account.
+            It keeps its name and its place in this list.
+          </DialogDescription>
+        </DialogHeader>
+
+        <ProviderSignIn
+          kind={account.kind}
+          label={account.label}
+          reauthAccountId={account.key.slice("custom:".length)}
+          onConnected={connected}
+        />
+
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            Close
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function ProviderSection({ kind }: { kind: ProviderKind }) {
   const rpc = useRpc<typeof rpcContract>();
   const { snapshot, apply, reportError } = useSnapshot();
   const [isAdding, setIsAdding] = useState(false);
+  const [reauthing, setReauthing] = useState<AccountUsage | null>(null);
 
   const accounts = useMemo(
     () =>
       (snapshot?.accounts ?? []).filter(
         (account) =>
           account.kind === kind &&
-          (account.status === "ok" || (snapshot?.showDisconnected ?? false)),
+          isAccountVisible(account, snapshot?.showDisconnected ?? false),
       ),
     [kind, snapshot],
   );
@@ -841,6 +931,14 @@ function ProviderSection({ kind }: { kind: ProviderKind }) {
                     }
                   : null
               }
+              onReauth={
+                // Only accounts connected here: a default row is the machine's
+                // own harness session, and signing that in again belongs to
+                // that machine's CLI, not to this page.
+                account.source === "custom" && account.status !== "ok"
+                  ? () => setReauthing(account)
+                  : null
+              }
             />
           ))}
         </ul>
@@ -855,6 +953,17 @@ function ProviderSection({ kind }: { kind: ProviderKind }) {
         open={isAdding}
         onOpenChange={setIsAdding}
         suggestedLabel={suggestedLabel}
+        onConnected={apply}
+      />
+
+      <ReauthDialog
+        account={reauthing}
+        open={reauthing !== null}
+        onOpenChange={(next) => {
+          if (!next) {
+            setReauthing(null);
+          }
+        }}
         onConnected={apply}
       />
     </div>
@@ -884,7 +993,10 @@ function DisplaySection() {
               .catch(reportError);
           }}
         >
-          <SelectTrigger className="h-8 w-[10.5rem]" aria-label="Footer bars mode">
+          <SelectTrigger
+            className="h-8 w-[10.5rem]"
+            aria-label="Footer bars mode"
+          >
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -902,7 +1014,10 @@ function DisplaySection() {
               .catch(reportError);
           }}
         >
-          <SelectTrigger className="h-8 w-[9.5rem]" aria-label="Bar display mode">
+          <SelectTrigger
+            className="h-8 w-[9.5rem]"
+            aria-label="Bar display mode"
+          >
             <SelectValue />
           </SelectTrigger>
           <SelectContent>

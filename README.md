@@ -17,10 +17,15 @@ see, drawn as percentage bars in one place: **Claude**, **Codex**, and
   right above BB's footer action row — no panel to open, nothing to hover.
 - **Bars read `% used` by default**; a setting switches every bar to
   `% remaining`.
-- **Nothing is written back to a harness.** Credential files and keychain
-  entries are read only, so Claude Code / Codex keep owning their tokens and
-  their refresh cycle. An aged-out token reports `Session expired` rather than
-  being rotated behind the harness's back.
+- **Nothing is written back to a harness.** Credential files and keychain entries
+  belonging to Claude Code, the Codex CLI, or Cursor are read only, so those tools
+  keep owning their tokens and their refresh cycle. One of their aged-out tokens
+  reports `Session expired` rather than being rotated behind their back.
+- **Accounts you sign in here keep themselves alive.** Their profile lives under
+  `~/.bb-provider-usage/` and no CLI ever runs against it, so this plugin renews
+  those tokens itself — the only credentials it ever writes.
+- **An account that stops reporting stays on screen**, with a **Re-authenticate**
+  button, instead of quietly vanishing from the list.
 
 ## Install
 
@@ -93,9 +98,14 @@ button stays, as the keyboard- and tooltip-accessible way to open the page.
 | Setting            | Default   | Effect                                                                  |
 | ------------------ | --------- | ----------------------------------------------------------------------- |
 | `displayMode`      | `used`    | `used` or `remaining` for every bar and the CLI                         |
-| `footerBars`       | `account` | Footer strip: one session bar per `account`, one per `window`, or `off`  |
+| `footerBars`       | `account` | Footer strip: one session bar per `account`, one per `window`, or `off` |
 | `refreshMinutes`   | `5`       | Background refresh interval (`2`, `5`, `15`, `60`)                      |
-| `showDisconnected` | `false`   | Also list providers that are installed but not signed in                |
+| `showDisconnected` | `false`   | Also list providers that are installed but never signed in              |
+
+`showDisconnected` only governs harness rows that were *never* connected — where
+nothing was lost and there is nothing to report. Accounts you connected here are
+always listed whatever they report, and a harness row that has *lost* a working
+session stays visible too.
 
 Edit them on the plugin page — the two pickers there set `footerBars` and
 `displayMode`, and the footer repaints immediately — or from the CLI:
@@ -123,10 +133,32 @@ new credential has proved it can report usage. A flow that ends without an
 account removes its profile directory again, and closing the dialog, cancelling,
 or reloading the plugin ends the sign-in process with it.
 
-No OAuth client is re-implemented here: each provider's CLI performs its own
-token exchange and keeps owning the refresh cycle, which is why these are the
-exact flows those CLIs ship. Cursor keeps one session per machine, so signing in
-there replaces the machine's current Cursor session rather than adding a second.
+No OAuth client is re-implemented for signing in: each provider's CLI performs its
+own token exchange, which is why these are the exact flows those CLIs ship. Cursor
+keeps one session per machine, so signing in there replaces the machine's current
+Cursor session rather than adding a second.
+
+## When an account stops reporting
+
+An access token lasts hours, so an account signed in through this plugin would go
+quiet on its own: nothing else ever runs against its isolated profile. Two things
+keep that from becoming a row that silently disappears.
+
+**It renews itself.** Once the token in one of this plugin's own profiles has aged
+out, the refresh token beside it is traded for a new one at the provider's token
+endpoint and written straight back to that profile. This is scoped to
+`~/.bb-provider-usage/` deliberately: these providers invalidate the old refresh
+token on every use, so renewing a *harness's* credential would sign Claude Code or
+the Codex CLI out. Those keep reporting `Session expired` instead. Cursor exposes
+no refresh flow, so it is always re-authenticated by hand.
+
+**Otherwise it asks.** When the refresh token itself has died — revoked, or too
+old — the account stays in its section with a `Session expired` badge and a
+**Re-authenticate** button. That runs the same provider sign-in against a fresh
+profile and points the *existing* account at the result, so it keeps its name and
+its place in the list instead of being replaced by a second row beside a dead one;
+the profile it stopped using is then removed. `bb usage show` prints the same
+status, along with the id to disconnect.
 
 **Existing credentials** work too, from the same dialog's *connect an existing
 credential* path or from a terminal:
